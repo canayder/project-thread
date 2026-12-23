@@ -1,0 +1,16 @@
+name: Probe
+on:
+  pull_request:
+    branches: [main]
+jobs:
+  probe:
+    runs-on: windows-latest
+    steps:
+      - shell: bash
+        run: |
+          B='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36'
+          H='Mozilla/5.0 (compatible; LinkPreview/1.0)'
+          for u in https://en.wikipedia.org/wiki/Tulip https://tr.wikipedia.org/wiki/Lale https://www.rhs.org.uk/plants/tulip https://www.visitlisboa.com/en https://www.booking.com/city/pt/lisbon.html https://www.bbc.co.uk/food/recipes/sourdough_loaf_08213 https://www.youtube.com/watch?v=dQw4w9WgXcQ https://www.britannica.com/plant/tulip; do
+            for a in "$B" "$H"; do curl -sL -m 15 -A "$a" -H 'Accept: text/html,application/xhtml+xml' -o out.html -w "%{http_code} %{size_download} ${a: -25} $u\n" "$u" || true; grep -aoiE '<title[^>]*>[^<]{0,80}' out.html | head -1 || true; done
+          done
+          curl -s -m 15 -A "$B" https://en.wikipedia.org/wiki/Tulip | head -c 600
