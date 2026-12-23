@@ -34,7 +34,9 @@ def press(*keys):
 
 def write(text):
     for character in text:
-        press(SPACE if character == " " else ord(character.upper()))
+        # Which key gives a character, and whether Shift is needed, depends on the keyboard layout.
+        key = user32.VkKeyScanW(ctypes.c_wchar(character))
+        press(*([SHIFT] if key & 0x100 else []), key & 0xFF)
         time.sleep(0.01)
 
 
@@ -62,6 +64,10 @@ def explain():
             print("window:", line, flush=True)
     held = [key for key in range(1, 255) if user32.GetAsyncKeyState(key) & 0x8000]
     print("keys held:", held, flush=True)
+    connection = sqlite3.connect(DATABASE)
+    for table in ("notes", "links"):
+        print(f"{table}:", connection.execute(f"SELECT * FROM {table}").fetchall(), flush=True)
+    connection.close()
 
 
 def visible():
