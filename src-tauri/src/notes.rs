@@ -1,4 +1,6 @@
 use crate::arrange::{Arrangement, Item, Place};
+use crate::meaning::{self, Meaning};
+use crate::model_files;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -8,6 +10,10 @@ const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
 /// How many of the most recently typed words are used to look for matches.
 const MATCH_WORDS: usize = 12;
 
+/// How alike in meaning a note must be to be suggested, and what sharing words adds to that.
+const MATCH: f32 = 0.35;
+const SHARED_WORDS: f32 = 0.25;
+
 /// Words too common to say anything about what a note is about.
 pub const COMMON_WORDS: &[&str] = &[
     "about", "all", "also", "and", "any", "are", "been", "but", "can", "could", "did", "does",
@@ -15,7 +21,14 @@ pub const COMMON_WORDS: &[&str] = &[
     "just", "like", "may", "more", "need", "not", "now", "off", "one", "our", "out", "over", "she",
     "should", "some", "than", "that", "the", "their", "them", "then", "there", "these", "they",
     "this", "too", "very", "want", "was", "were", "what", "when", "where", "which", "who", "why",
-    "will", "with", "would", "you", "your",
+    "will", "with", "would", "you", "your", //
+    "acaba", "ama", "ancak", "aynı", "bana", "bazı", "belki", "ben", "beni", "benim", "beri",
+    "bile", "bir", "biraz", "biri", "biz", "bize", "bizim", "bunu", "bunun", "bütün", "çok",
+    "çünkü", "daha", "değil", "diye", "eğer", "fakat", "gibi", "göre", "hangi", "hem", "hep",
+    "hepsi", "her", "hiç", "için", "ile", "ise", "işte", "kadar", "karşı", "kendi", "kim",
+    "lazım", "nasıl", "neden", "nerede", "niye", "olan", "olarak", "oldu", "olduğu", "olsun",
+    "olur", "ona", "onu", "onun", "oysa", "sana", "sanki", "sen", "seni", "senin", "siz", "şey",
+    "şimdi", "şöyle", "şunu", "tüm", "var", "veya", "yani", "yok", "zaten",
 ];
 
 #[derive(Debug, Serialize)]
@@ -88,6 +101,19 @@ pub fn initialize(connection: &Connection) -> rusqlite::Result<()> {
                  seen_at TEXT NOT NULL
              );
              PRAGMA user_version = 3;
+             COMMIT;",
+        )?;
+    }
+    if version < 4 {
+        connection.execute_batch(
+            "BEGIN;
+             -- seen_at is the note's modified_at when its meaning was worked out.
+             CREATE TABLE meanings (
+                 note_id INTEGER PRIMARY KEY REFERENCES notes (id) ON DELETE CASCADE,
+                 seen_at TEXT NOT NULL,
+                 meaning BLOB NOT NULL
+             );
+             PRAGMA user_version = 4;
              COMMIT;",
         )?;
     }
@@ -198,75 +224,180 @@ fn match_query(text: &str) -> Option<String> {
     (!terms.is_empty()).then(|| terms.join(" OR "))
 }
 
-/// Earlier notes that share words with `text`, best match first.
+/// Earlier notes about the same thing as `text`, best match first. Without its meaning, only
+/// notes that share words with it are found.
 pub fn matching(
     connection: &Connection,
     text: &str,
+    meaning: Option<&Meaning>,
     exclude: Option<i64>,
-    limit: i64,
+    limit: usize,
 ) -> rusqlite::Result<Vec<Note>> {
     let Some(query) = match_query(text) else {
         return Ok(Vec::new());
     };
-    connection
+    // Sharing words counts towards a match too, so more of them are ranked than are returned.
+    let by_words: Vec<i64> = connection
         .prepare_cached(
-            "SELECT n.id, n.content FROM notes_fts
+            "SELECT n.id FROM notes_fts
              JOIN notes n ON n.id = notes_fts.rowid
              WHERE notes_fts MATCH ?1 AND n.deleted_at IS NULL AND n.id IS NOT ?2
              ORDER BY bm25(notes_fts), n.modified_at DESC
              LIMIT ?3",
         )?
-        .query_map(params![query, exclude, limit], note)?
+        .query_map(params![query, exclude, 3 * limit as i64], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let ranked = match meaning {
+        None => by_words,
+        Some(meaning) => {
+            let mut found: Vec<(f32, i64)> = connection
+                .prepare_cached(
+                    "SELECT n.id, m.meaning FROM meanings m JOIN notes n ON n.id = m.note_id
+                     WHERE n.deleted_at IS NULL AND n.id IS NOT ?1",
+                )?
+                .query_map([exclude], |row| {
+                    let id = row.get(0)?;
+                    let theirs = meaning::from_bytes(row.get_ref(1)?.as_blob()?);
+                    Ok((meaning::alike(meaning, &theirs), id))
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            for (alike, id) in &mut found {
+                if let Some(rank) = by_words.iter().position(|other| other == id) {
+                    *alike += SHARED_WORDS / (1.0 + rank as f32);
+                }
+            }
+            found.retain(|(alike, _)| *alike >= MATCH);
+            found.sort_by(|a, b| b.0.total_cmp(&a.0));
+            // Notes the model has not read yet can still match by their words.
+            let mut ranked: Vec<i64> = found.into_iter().map(|(_, id)| id).take(limit).collect();
+            let unread = without_meaning(connection, 50)?;
+            ranked.extend(
+                by_words.iter().filter(|id| unread.iter().any(|(note, _)| note.id == **id)),
+            );
+            let mut seen = HashSet::new();
+            ranked.retain(|id| seen.insert(*id));
+            ranked
+        }
+    };
+    ranked
+        .into_iter()
+        .take(limit)
+        .filter_map(|id| read(connection, id).transpose())
         .collect()
 }
 
-/// Every note with its place, for arranging, or None when nothing changed since the last time.
-/// The second part is each note's modified_at, to hand back to `save_arrangement`.
-pub fn to_arrange(
+/// Notes whose meaning is unknown or out of date, latest first, each with its modified_at.
+pub fn without_meaning(
     connection: &Connection,
-) -> rusqlite::Result<Option<(Vec<Item>, HashMap<i64, String>)>> {
+    limit: i64,
+) -> rusqlite::Result<Vec<(Note, String)>> {
+    connection
+        .prepare_cached(
+            "SELECT n.id, n.content, n.modified_at
+             FROM notes n LEFT JOIN meanings m ON m.note_id = n.id
+             WHERE n.deleted_at IS NULL AND m.seen_at IS NOT n.modified_at
+             ORDER BY n.modified_at DESC LIMIT ?1",
+        )?
+        .query_map([limit], |row| Ok((note(row)?, row.get(2)?)))?
+        .collect()
+}
+
+pub fn save_meaning(
+    connection: &Connection,
+    id: i64,
+    modified_at: &str,
+    meaning: &[f32],
+) -> rusqlite::Result<()> {
+    // The note may have been cleared out meanwhile.
+    connection
+        .prepare_cached(
+            "INSERT INTO meanings (note_id, seen_at, meaning)
+             SELECT id, ?2, ?3 FROM notes WHERE id = ?1
+             ON CONFLICT (note_id) DO UPDATE
+             SET seen_at = excluded.seen_at, meaning = excluded.meaning",
+        )?
+        .execute(params![id, modified_at, meaning::to_bytes(meaning)])?;
+    Ok(())
+}
+
+/// Forgets meanings that came from another model, which can't be compared with new ones.
+pub fn use_model(connection: &Connection) -> rusqlite::Result<()> {
+    if setting(connection, "model")?.as_deref() != Some(model_files::VERSION) {
+        connection.execute("DELETE FROM meanings", [])?;
+        set_setting(connection, "model", model_files::VERSION)?;
+    }
+    Ok(())
+}
+
+/// Whether the canvas is grouped by meaning. Until the model has read every note, it is by words.
+pub fn by_meaning(connection: &Connection) -> rusqlite::Result<bool> {
+    Ok(setting(connection, "grouped_by")?.as_deref() == Some(model_files::VERSION))
+}
+
+pub struct ToArrange {
+    pub items: Vec<Item>,
+    pub by_meaning: bool,
+    /// The modified_at of each note that will be up to date once this is arranged.
+    seen: HashMap<i64, String>,
+}
+
+/// Every note with its place, for arranging, or None when nothing changed since the last time.
+/// With `afresh`, all notes are given new places by meaning.
+pub fn to_arrange(connection: &Connection, afresh: bool) -> rusqlite::Result<Option<ToArrange>> {
+    let by_meaning = afresh || by_meaning(connection)?;
+    // By meaning, a note that has a place waits until its new meaning is known.
     let waiting: bool = connection.query_row(
         "SELECT EXISTS (
-             SELECT 1 FROM notes n LEFT JOIN places p ON p.note_id = n.id
-             WHERE n.deleted_at IS NULL AND (p.seen_at IS NULL OR p.seen_at <> n.modified_at)
+             SELECT 1 FROM notes n
+             LEFT JOIN places p ON p.note_id = n.id
+             LEFT JOIN meanings m ON m.note_id = n.id
+             WHERE n.deleted_at IS NULL AND (p.seen_at IS NULL OR
+                 (p.seen_at <> n.modified_at AND (NOT ?1 OR m.seen_at = n.modified_at)))
          )",
-        [],
+        [by_meaning],
         |row| row.get(0),
     )?;
-    if !waiting {
+    if !waiting && !afresh {
         return Ok(None);
     }
     let mut seen = HashMap::new();
     let items = connection
         .prepare(
-            "SELECT n.id, n.content, n.modified_at, p.seen_at, p.group_id, p.x, p.y
-             FROM notes n LEFT JOIN places p ON p.note_id = n.id
+            "SELECT n.id, n.content, n.modified_at, p.seen_at, p.group_id, p.x, p.y,
+                 m.seen_at IS n.modified_at, CASE WHEN ?1 THEN m.meaning END
+             FROM notes n
+             LEFT JOIN places p ON p.note_id = n.id
+             LEFT JOIN meanings m ON m.note_id = n.id
              WHERE n.deleted_at IS NULL ORDER BY n.id",
         )?
-        .query_map([], |row| {
+        .query_map([by_meaning], |row| {
             let id = row.get(0)?;
             let modified_at: String = row.get(2)?;
             let seen_at: Option<String> = row.get(3)?;
-            let changed = seen_at.as_ref().is_some_and(|seen_at| *seen_at != modified_at);
+            let known = !by_meaning || row.get(7)?;
+            let changed = known && seen_at.as_ref().is_some_and(|seen_at| *seen_at != modified_at);
             let place = match seen_at {
-                Some(_) => Some(Place {
+                Some(_) if !afresh => Some(Place {
                     group: row.get(4)?,
                     x: row.get(5)?,
                     y: row.get(6)?,
                 }),
-                None => None,
+                _ => None,
             };
-            seen.insert(id, modified_at);
-            Ok(Item { id, content: row.get(1)?, place, changed })
+            if known {
+                seen.insert(id, modified_at);
+            }
+            let meaning = row.get_ref(8)?.as_blob_or_null()?.map(meaning::from_bytes);
+            Ok(Item { id, content: row.get(1)?, place, changed, meaning })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(Some((items, seen)))
+    Ok(Some(ToArrange { items, by_meaning, seen }))
 }
 
 pub fn save_arrangement(
     connection: &Connection,
     arrangement: &Arrangement,
-    seen: &HashMap<i64, String>,
+    arranged: &ToArrange,
 ) -> rusqlite::Result<()> {
     let change = connection.unchecked_transaction()?;
     {
@@ -280,13 +411,16 @@ pub fn save_arrangement(
         }
         let mut mark = change
             .prepare("UPDATE places SET seen_at = ?2 WHERE note_id = ?1 AND seen_at <> ?2")?;
-        for (id, modified_at) in seen {
+        for (id, modified_at) in &arranged.seen {
             mark.execute(params![id, modified_at])?;
         }
         change.execute("DELETE FROM groups", [])?;
         let mut group = change.prepare("INSERT INTO groups (id, title) VALUES (?1, ?2)")?;
         for (id, title) in &arrangement.titles {
             group.execute(params![id, title])?;
+        }
+        if arranged.by_meaning {
+            set_setting(&change, "grouped_by", model_files::VERSION)?;
         }
     }
     change.commit()
@@ -365,10 +499,30 @@ mod tests {
     }
 
     fn matches(connection: &Connection, text: &str) -> rusqlite::Result<Vec<i64>> {
-        Ok(matching(connection, text, None, 3)?
+        Ok(matching(connection, text, None, None, 3)?
             .iter()
             .map(|note| note.id)
             .collect())
+    }
+
+    fn arrange(connection: &Connection, afresh: bool) -> rusqlite::Result<()> {
+        let waiting = to_arrange(connection, afresh)?.expect("something to arrange");
+        let arrangement = crate::arrange::arrange(&waiting.items, waiting.by_meaning);
+        save_arrangement(connection, &arrangement, &waiting)
+    }
+
+    /// Gives each note without a meaning one that points along its first letter.
+    fn read_all(connection: &Connection) -> rusqlite::Result<()> {
+        for (note, modified_at) in without_meaning(connection, 100)? {
+            save_meaning(connection, note.id, &modified_at, &pretend_meaning(&note.content))?;
+        }
+        Ok(())
+    }
+
+    fn pretend_meaning(text: &str) -> Meaning {
+        let mut meaning = vec![0.0; meaning::SIZE];
+        meaning[usize::from(text.as_bytes()[0])] = 1.0;
+        meaning
     }
 
     #[test]
@@ -437,7 +591,7 @@ mod tests {
         assert_eq!(matches(&connection, "plant")?, [1]);
         assert_eq!(matches(&connection, "The garden needs more water this week, I think")?, [1]);
         assert!(matches(&connection, "what about the")?.is_empty());
-        assert!(matching(&connection, "garden", Some(1), 3)?.is_empty());
+        assert!(matching(&connection, "garden", None, Some(1), 3)?.is_empty());
         Ok(())
     }
 
@@ -451,9 +605,8 @@ mod tests {
     #[test]
     fn arranging_places_every_note_once() -> TestResult {
         let connection = notebook(&["Garden fence", "Garden plants", "Garden hedge", "Dentist"])?;
-        let (items, seen) = to_arrange(&connection)?.unwrap();
-        save_arrangement(&connection, &crate::arrange::arrange(&items), &seen)?;
-        assert!(to_arrange(&connection)?.is_none());
+        arrange(&connection, false)?;
+        assert!(to_arrange(&connection, false)?.is_none());
 
         let before = canvas(&connection)?;
         assert_eq!(before.cards.len(), 4);
@@ -461,8 +614,7 @@ mod tests {
 
         save(&connection, None, "Garden bench")?;
         delete(&connection, 4)?;
-        let (items, seen) = to_arrange(&connection)?.unwrap();
-        save_arrangement(&connection, &crate::arrange::arrange(&items), &seen)?;
+        arrange(&connection, false)?;
         let after = canvas(&connection)?;
         assert_eq!(after.cards.len(), 4);
         for (old, new) in before.cards.iter().zip(&after.cards).take(3) {
@@ -477,6 +629,57 @@ mod tests {
     }
 
     #[test]
+    fn groups_by_meaning_once_every_note_has_one() -> TestResult {
+        let connection = notebook(&["Ax", "Bee", "Apple", "Ant"])?;
+        use_model(&connection)?;
+        arrange(&connection, false)?;
+        assert!(canvas(&connection)?.titles.is_empty());
+
+        read_all(&connection)?;
+        arrange(&connection, true)?;
+        let groups = |cards: &[Card]| cards.iter().map(|card| card.group).collect::<Vec<_>>();
+        let before = canvas(&connection)?;
+        assert_eq!(groups(&before.cards), [Some(1), None, Some(1), Some(1)]);
+
+        // A new note waits among the loose ones until its meaning is known.
+        save(&connection, None, "Arrow")?;
+        arrange(&connection, false)?;
+        assert_eq!(canvas(&connection)?.cards[4].group, None);
+        assert!(to_arrange(&connection, false)?.is_none());
+        read_all(&connection)?;
+        arrange(&connection, false)?;
+        let after = canvas(&connection)?;
+        assert_eq!(after.cards[4].group, Some(1));
+        for (old, new) in before.cards.iter().zip(&after.cards) {
+            assert_eq!((old.x, old.y, old.group), (new.x, new.y, new.group));
+        }
+
+        // Another model's meanings are dropped, and so are those of rewritten notes.
+        save(&connection, Some(1), "Bird")?;
+        assert_eq!(without_meaning(&connection, 9)?.len(), 1);
+        set_setting(&connection, "model", "another")?;
+        use_model(&connection)?;
+        assert_eq!(without_meaning(&connection, 9)?.len(), 5);
+        Ok(())
+    }
+
+    #[test]
+    fn matches_by_meaning_and_by_words() -> TestResult {
+        let connection = notebook(&["Hornbeam", "Hedge", "Dentist"])?;
+        read_all(&connection)?;
+        save(&connection, None, "Dentist price")?;
+        let find = |text: &str| -> rusqlite::Result<Vec<i64>> {
+            let found = matching(&connection, text, Some(&pretend_meaning(text)), None, 3)?;
+            Ok(found.iter().map(|note| note.id).collect())
+        };
+        assert_eq!(find("Hedge height")?, [2, 1]);
+        // The last note has not been read by the model yet.
+        assert_eq!(find("Dentist")?, [3, 4]);
+        assert!(find("Zebra")?.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn steps_through_notes_in_order() -> TestResult {
         let connection = notebook(&["One", "Two", "Three"])?;
         delete(&connection, 2)?;
@@ -484,6 +687,29 @@ mod tests {
         assert_eq!(older(&connection, Some(3))?.unwrap().id, 1);
         assert_eq!(newer(&connection, 1)?.unwrap().id, 3);
         assert!(newer(&connection, 3)?.is_none());
+        Ok(())
+    }
+
+    /// Run with `cargo test --release -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "measures speed"]
+    fn speed_of_matching_ten_thousand_notes() -> TestResult {
+        let connection = notebook(&[])?;
+        connection.execute_batch("BEGIN")?;
+        for index in 0..10_000 {
+            save(&connection, None, &format!("{} garden note {index}", index % 97))?;
+        }
+        for (note, modified_at) in without_meaning(&connection, 10_000)? {
+            save_meaning(&connection, note.id, &modified_at, &pretend_meaning(&note.content))?;
+        }
+        connection.execute_batch("COMMIT")?;
+        let meaning = pretend_meaning("1");
+        let start = std::time::Instant::now();
+        assert_eq!(matching(&connection, "garden plants", Some(&meaning), None, 3)?.len(), 3);
+        println!("matching: {:?}", start.elapsed());
+        let start = std::time::Instant::now();
+        to_arrange(&connection, true)?;
+        println!("reading everything: {:?}", start.elapsed());
         Ok(())
     }
 }

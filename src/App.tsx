@@ -190,6 +190,23 @@ export default function App() {
   }, [attempt, newNote, putAway, save]);
 
   useEffect(() => {
+    if (!canvas) return;
+    // Notes find their groups in the background, which can finish while the canvas is open.
+    let closed = false;
+    const listener = listen("arranged", () => {
+      invoke<CanvasData>("canvas")
+        .then((notes) => {
+          if (!closed) setCanvas(notes);
+        })
+        .catch(() => undefined);
+    });
+    return () => {
+      closed = true;
+      void listener.then((stop) => stop());
+    };
+  }, [canvas]);
+
+  useEffect(() => {
     void invoke<string | null>("page_ready").then((taken) => {
       if (taken) setAsking(`Another app uses ${taken}. Press a new shortcut`);
     });

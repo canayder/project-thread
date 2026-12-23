@@ -5,3 +5,4 @@ src-tauri/gen
 *.sqlite
 *.sqlite-shm
 *.sqlite-wal
+src-tauri/windows/

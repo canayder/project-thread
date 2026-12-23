@@ -1,5 +1,8 @@
 mod arrange;
+mod meaning;
+mod model_files;
 mod notes;
+mod worker;
 
 use notes::{Canvas, Note};
 use rusqlite::Connection;
@@ -11,6 +14,7 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow, WindowEvent};
 use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
+use worker::{Files, Worker};
 
 const DEFAULT_SHORTCUT: &str = "Ctrl+Shift+Space";
 /// Passed when Windows starts the app, so that it waits out of sight.
@@ -18,8 +22,7 @@ const HIDDEN: &str = "--hidden";
 
 struct AppState {
     connection: Mutex<Connection>,
-    /// Held while arranging, so that two runs never place the same note.
-    arranging: Mutex<()>,
+    worker: Worker,
     /// The page is loaded and can save its own text before the window hides or the app quits.
     page_ready: AtomicBool,
     /// The page was asked for before it had loaded.
@@ -34,17 +37,6 @@ impl AppState {
         let connection = self.connection.lock().map_err(|error| error.to_string())?;
         action(&connection).map_err(|error| error.to_string())
     }
-
-    /// Gives new and changed notes a place. The slow part runs without holding the notes, so
-    /// typing and saving carry on meanwhile.
-    fn arrange(&self) -> Result<(), String> {
-        let _guard = self.arranging.lock().map_err(|error| error.to_string())?;
-        if let Some((items, seen)) = self.notes(notes::to_arrange)? {
-            let arrangement = arrange::arrange(&items);
-            self.notes(|connection| notes::save_arrangement(connection, &arrangement, &seen))?;
-        }
-        Ok(())
-    }
 }
 
 #[tauri::command(async)]
@@ -53,7 +45,9 @@ fn save_note(
     content: String,
     state: State<'_, AppState>,
 ) -> Result<Option<i64>, String> {
-    state.notes(|connection| notes::save(connection, id, &content))
+    let id = state.notes(|connection| notes::save(connection, id, &content))?;
+    state.worker.wake(true);
+    Ok(id)
 }
 
 #[tauri::command(async)]
@@ -90,12 +84,14 @@ fn matching_notes(
     exclude: Option<i64>,
     state: State<'_, AppState>,
 ) -> Result<Vec<Note>, String> {
-    state.notes(|connection| notes::matching(connection, &text, exclude, 3))
+    let meaning = state.worker.meaning(&text);
+    state.notes(|connection| notes::matching(connection, &text, meaning.as_ref(), exclude, 3))
 }
 
 #[tauri::command(async)]
 fn canvas(state: State<'_, AppState>) -> Result<Canvas, String> {
-    state.arrange()?;
+    state.worker.arrange_now()?;
+    state.worker.wake(false);
     state.notes(notes::canvas)
 }
 
@@ -139,6 +135,8 @@ fn page_ready(app: AppHandle) -> Option<String> {
     state.page_ready.store(true, Ordering::Relaxed);
     let wanted = state.wanted.swap(false, Ordering::Relaxed);
     let shortcut = current_shortcut(&app);
+    // Anything left over from last time, such as notes that were never read.
+    state.worker.wake(false);
     let taken = !app.global_shortcut().is_registered(shortcut.as_str());
     if taken || wanted || !std::env::args().any(|argument| argument == HIDDEN) {
         show(&app);
@@ -155,8 +153,7 @@ fn show_window(app: AppHandle) {
 fn hide_window(window: WebviewWindow) -> Result<(), String> {
     window.hide().map_err(|error| error.to_string())?;
     // Tidy up out of sight, so the canvas is ready when it is next opened.
-    let app = window.app_handle().clone();
-    std::thread::spawn(move || app.state::<AppState>().arrange());
+    window.state::<AppState>().worker.wake(false);
     Ok(())
 }
 
@@ -302,17 +299,23 @@ pub fn run() {
         .setup(|app| {
             let app_data_dir = app.path().app_data_dir()?;
             fs::create_dir_all(&app_data_dir)?;
-            let connection = Connection::open(app_data_dir.join("project-thread.sqlite"))?;
+            let file = app_data_dir.join("project-thread.sqlite");
+            let connection = Connection::open(&file)?;
             notes::initialize(&connection)?;
             notes::purge_deleted(&connection)?;
+            notes::use_model(&connection)?;
+            let second = Connection::open(&file)?;
+            notes::initialize(&second)?;
+            let (worker, wakes) = Worker::new(second);
             app.manage(AppState {
                 connection: Mutex::new(connection),
-                arranging: Mutex::new(()),
+                worker,
                 page_ready: AtomicBool::new(false),
                 wanted: AtomicBool::new(false),
             });
 
             let handle = app.handle();
+            worker::start(handle, wakes, Files::locate(handle)?);
             enable_autostart_once(handle);
             build_tray(handle)?;
             let shortcut = current_shortcut(handle);
