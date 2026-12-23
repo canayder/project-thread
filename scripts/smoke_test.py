@@ -5,6 +5,7 @@ Usage: python scripts/smoke_test.py <path to project-thread.exe> <folder for scr
 
 import ctypes
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -196,6 +197,23 @@ def main():
     press(CTRL, SHIFT, SPACE)
     wait("shortcut to page in front after a rest", in_front)
     app.kill()
+    app.wait()
+
+    # The model must not slow down opening the app, so compare starts with and without it.
+    model = next(Path(os.environ["LOCALAPPDATA"], "com.projectthread.desktop").glob("embedding*"))
+    aside = model.with_name("aside")
+    for _ in range(3):
+        for with_model in (True, False):
+            time.sleep(3)
+            if not with_model:
+                model.rename(aside)
+            app = subprocess.Popen([executable])
+            wait(f"full start {'with' if with_model else 'without'} the model", in_front)
+            app.kill()
+            app.wait()
+            if not with_model:
+                shutil.rmtree(model, ignore_errors=True)
+                aside.rename(model)
 
 
 main()
