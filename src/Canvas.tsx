@@ -31,11 +31,17 @@ const still = () => window.matchMedia("(prefers-reduced-motion: reduce)").matche
 export default function Canvas({ data, current, onOpen }: Props) {
   const element = useRef<HTMLCanvasElement>(null);
   const scene = useMemo(() => buildScene(data), [data]);
+  /** What to draw, for a movement that started before the notes were arranged again. */
+  const shown = useRef({ scene, current });
+  shown.current = { scene, current };
   const camera = useRef<Camera>({ x: 0, y: 0, scale: 1 });
+  /** Where the view is headed until someone moves it, so that it can follow the current note. */
+  const following = useRef<Camera | null>(null);
   const hovered = useRef<number | null>(null);
   const frame = useRef(0);
   const move = useRef(0);
   const press = useRef<{ x: number; y: number; dragged: boolean } | null>(null);
+  const opened = useRef(false);
   const opening = useRef(false);
   const titles = useRef<Title[]>([]);
   const [cursor, setCursor] = useState("default");
@@ -54,16 +60,16 @@ export default function Canvas({ data, current, onOpen }: Props) {
         canvas.width = Math.round(width * ratio);
         canvas.height = Math.round(height * ratio);
       }
-      titles.current = draw(context, scene, camera.current, {
+      titles.current = draw(context, shown.current.scene, camera.current, {
         width,
         height,
         ratio,
         dark: window.matchMedia("(prefers-color-scheme: dark)").matches,
-        current,
+        current: shown.current.current,
         hovered: hovered.current,
       });
     });
-  }, [current, scene]);
+  }, []);
 
   const moveTo = useCallback(
     (target: Camera, after?: () => void) => {
@@ -132,6 +138,7 @@ export default function Canvas({ data, current, onOpen }: Props) {
   const zoom = useCallback(
     (factor: number, x: number, y: number) => {
       if (opening.current) return;
+      following.current = null;
       const point = locate(x, y);
       const before = camera.current;
       if (factor > 1 && before.scale >= MAX_SCALE * 0.95) {
@@ -155,19 +162,39 @@ export default function Canvas({ data, current, onOpen }: Props) {
 
   useEffect(() => {
     const canvas = element.current!;
-    canvas.focus();
     const { clientWidth: width, clientHeight: height } = canvas;
     const card = scene.cards.find((other) => other.id === current);
+    if (opened.current) {
+      // The notes were arranged again. Only follow the note this view was opened on.
+      const before = following.current;
+      if (card && before && (before.x !== card.x || before.y !== card.y)) {
+        following.current = { x: card.x, y: card.y, scale: before.scale };
+        moveTo(following.current);
+      } else {
+        redraw();
+      }
+      return;
+    }
+    opened.current = true;
+    canvas.focus();
     if (card) {
       camera.current = { x: card.x, y: card.y, scale: width / CARD.width };
-      moveTo({ x: card.x, y: card.y, scale: 0.8 });
+      following.current = { x: card.x, y: card.y, scale: 0.8 };
+      moveTo(following.current);
     } else {
       const all = fit(scene.groups, width, height);
       camera.current = { ...all, scale: all.scale * 1.25 };
       moveTo(all);
     }
-    return () => cancelAnimationFrame(move.current);
-  }, [current, moveTo, scene]);
+  }, [current, moveTo, redraw, scene]);
+
+  useEffect(
+    () => () => {
+      cancelAnimationFrame(move.current);
+      opened.current = false;
+    },
+    [],
+  );
 
   useEffect(() => {
     const canvas = element.current!;
@@ -203,6 +230,7 @@ export default function Canvas({ data, current, onOpen }: Props) {
       const action = keys[event.key];
       if (!action || event.altKey || opening.current) return;
       event.preventDefault();
+      following.current = null;
       action();
     };
     window.addEventListener("keydown", onKeyDown);
@@ -224,6 +252,7 @@ export default function Canvas({ data, current, onOpen }: Props) {
       onPointerDown={(event) => {
         if (event.button !== 0 || opening.current) return;
         cancelAnimationFrame(move.current);
+        following.current = null;
         event.currentTarget.setPointerCapture(event.pointerId);
         press.current = { x: event.clientX, y: event.clientY, dragged: false };
       }}

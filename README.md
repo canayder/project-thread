@@ -8,8 +8,11 @@ Install Node.js and the [Rust toolchain](https://www.rust-lang.org/tools/install
 
 ```powershell
 npm.cmd ci
+python scripts/get_onnxruntime.py
 npm.cmd run tauri dev
 ```
+
+The Python script gets the files that run the language model, and is only needed once.
 
 Notes are stored in a SQLite database in the operating system's application-data directory.
 
@@ -30,6 +33,14 @@ The app starts with Windows and waits in the tray. `Ctrl+Shift+Space` opens a bl
 | `Ctrl+N`, or the + button | Start a new page, from the page or the canvas |
 | `Ctrl+D` | Delete the note, and `Ctrl+Z` brings it back |
 
-On the canvas, scroll to zoom and drag to move around. Click a group to go closer, or a note to open it. `0` shows everything, and `Esc` goes back to the page. Notes are grouped by the words they share. A note in a group keeps its place unless you rewrite it to be about something else.
+On the canvas, scroll to zoom and drag to move around. Click a group to go closer, or a note to open it. `0` shows everything, and `Esc` goes back to the page. Notes are grouped by what they are about, in English, Turkish or a mix of the two. A note in a group keeps its place unless you rewrite it to be about something else.
+
+## How it knows what a note is about
+
+A small language model, [EmbeddingGemma](https://huggingface.co/onnx-community/embeddinggemma-300m-ONNX), runs on your computer, so notes never leave it. The app downloads the model by itself the first time it runs, which is about 200 MB. Until that is done, notes are grouped by the words they share. Gemma is provided under and subject to the [Gemma Terms of Use](https://ai.google.dev/gemma/terms).
+
+The files in `src-tauri/meaning` are part of how notes are compared. After changing one of the text files there, set `PROJECT_THREAD_MODEL` to the model's folder and `ORT_DYLIB_PATH` to ONNX Runtime, and run `cargo test make_built_in -- --ignored` in `src-tauri`.
+
+## Deleting notes
 
 Clearing a page also deletes its note. Deleted notes are erased for good the next time the app starts.

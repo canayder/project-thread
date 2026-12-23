@@ -3,6 +3,7 @@
 //! Notes in a group never move, because people find things by remembering where they were. Only
 //! new notes, loose notes that now fit a group, and rewritten notes are given a new place.
 
+use crate::meaning::{self, Meaning};
 use crate::notes::COMMON_WORDS;
 use std::collections::{HashMap, HashSet};
 
@@ -10,10 +11,29 @@ use std::collections::{HashMap, HashSet};
 pub const CARD: (f64, f64) = (240.0, 160.0);
 pub const GAP: f64 = 24.0;
 
-/// How alike two notes, or a note and a group, must be to belong together (0 to 1).
-const ALIKE: f32 = 0.2;
-/// A rewritten note leaves its group only when it has clearly stopped fitting.
-const UNLIKE: f32 = 0.06;
+/// How alike notes must be to belong together (0 to 1).
+struct Limits {
+    /// Two notes, for their clusters to be compared at all.
+    pair: f32,
+    /// Two clusters, or a note and a group.
+    alike: f32,
+    /// A note that nothing else wants, and the group nearest to it.
+    leftover: f32,
+    /// A rewritten note leaves its group only when it has clearly stopped fitting.
+    unlike: f32,
+    /// A new group is put near one that is at least this much like it.
+    near: f32,
+}
+
+const BY_WORDS: Limits = Limits { pair: 0.2, alike: 0.2, leftover: 0.2, unlike: 0.06, near: 0.02 };
+/// Found by trying sample notes in English and Turkish.
+const BY_MEANING: Limits =
+    Limits { pair: 0.3, alike: 0.28, leftover: 0.2, unlike: 0.1, near: 0.05 };
+
+/// Only this many of a note's nearest others are looked at when clustering by meaning.
+const NEIGHBOURS: usize = 24;
+/// How well an everyday word must fit a group to be its title.
+const LABEL_FITS: f32 = 0.35;
 /// Fewer notes than this stay loose.
 const SMALLEST_GROUP: usize = 3;
 /// Free cells kept around a new group so it has room to grow.
@@ -39,12 +59,21 @@ const PASSING_WORDS: &[&str] = &[
 type Cell = (i32, i32);
 type Words = HashMap<u32, f32>;
 
+/// What a note is about: its meaning once that is known for all notes, its words until then.
+#[derive(Clone, Copy)]
+struct About<'a> {
+    words: &'a Words,
+    meaning: Option<&'a [f32]>,
+    turkish: bool,
+}
+
 pub struct Item {
     pub id: i64,
     pub content: String,
     pub place: Option<Place>,
     /// The text changed since the note was placed.
     pub changed: bool,
+    pub meaning: Option<Meaning>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -147,82 +176,126 @@ fn unit(mut words: Words) -> Words {
     words
 }
 
-/// The words of a set of notes added together.
+/// The words and meanings of a set of notes added together.
 #[derive(Clone, Default)]
 struct Topic {
-    sum: Words,
-    length: f32,
+    words: Words,
+    words_length: f32,
+    meaning: Vec<f32>,
+    notes: f32,
 }
 
 impl Topic {
-    fn add(&mut self, words: &Words) {
-        for (id, weight) in words {
-            *self.sum.entry(*id).or_insert(0.0) += weight;
+    fn add(&mut self, note: About) {
+        for (id, weight) in note.words {
+            *self.words.entry(*id).or_insert(0.0) += weight;
         }
-        self.length = length(&self.sum);
+        self.words_length = length(&self.words);
+        if let Some(meaning) = note.meaning {
+            self.meaning.resize(meaning.len(), 0.0);
+            self.meaning.iter_mut().zip(meaning).for_each(|(sum, number)| *sum += number);
+        }
+        self.notes += 1.0;
     }
 
-    /// Likeness to a note of length 1.
-    fn like(&self, words: &Words) -> f32 {
-        let shared: f32 = words
-            .iter()
-            .filter_map(|(id, weight)| Some(weight * self.sum.get(id)?))
-            .sum();
-        if self.length > 0.0 { shared / self.length } else { 0.0 }
+    /// Likeness to a note: the average over the notes in this topic when compared by meaning.
+    fn like(&self, note: About) -> f32 {
+        if let Some(meaning) = note.meaning {
+            return meaning::alike(&self.meaning, meaning) / self.notes.max(1.0);
+        }
+        let shared = shared(&self.words, note.words);
+        if self.words_length > 0.0 { shared / self.words_length } else { 0.0 }
     }
 
     /// Likeness of a note already in this topic to the rest of it.
-    fn like_others(&self, words: &Words) -> f32 {
-        let shared = self.like(words) * self.length;
-        let others = (self.length * self.length - 2.0 * shared + 1.0).max(0.0).sqrt();
+    fn like_others(&self, note: About) -> f32 {
+        if let Some(meaning) = note.meaning {
+            let others = (self.notes - 1.0).max(1.0);
+            return (meaning::alike(&self.meaning, meaning) - 1.0) / others;
+        }
+        let shared = shared(&self.words, note.words);
+        let others = (self.words_length.powi(2) - 2.0 * shared + 1.0).max(0.0).sqrt();
         if others > 0.01 { (shared - 1.0) / others } else { 0.0 }
     }
 
     fn like_topic(&self, other: &Topic) -> f32 {
-        let (small, large) = if self.sum.len() < other.sum.len() {
-            (self, other)
-        } else {
-            (other, self)
-        };
-        if small.length > 0.0 { large.like(&small.sum) / small.length } else { 0.0 }
+        if !self.meaning.is_empty() && !other.meaning.is_empty() {
+            return meaning::alike(&self.meaning, &other.meaning) / (self.notes * other.notes);
+        }
+        let lengths = self.words_length * other.words_length;
+        if lengths > 0.0 { shared(&self.words, &other.words) / lengths } else { 0.0 }
     }
 }
 
-/// Sorts loose notes into clusters: the most alike pairs join first, and clusters merge only while
-/// they are alike as a whole, so a chain of unrelated notes can't form one big group.
-fn cluster(loose: &[usize], weights: &[Words]) -> Vec<Vec<usize>> {
+fn shared(a: &Words, b: &Words) -> f32 {
+    let (small, large) = if a.len() < b.len() { (a, b) } else { (b, a) };
+    small.iter().filter_map(|(id, weight)| Some(weight * large.get(id)?)).sum()
+}
+
+/// Pairs of loose notes that share enough words, as (likeness, position, position).
+fn pairs_by_words(loose: &[usize], about: &[About]) -> Vec<(f32, usize, usize)> {
     let mut holders: HashMap<u32, Vec<usize>> = HashMap::new();
-    let mut pairs: Vec<(f32, usize, usize)> = Vec::new();
+    let mut pairs = Vec::new();
     let mut shared: HashMap<usize, f32> = HashMap::new();
     for (position, &note) in loose.iter().enumerate() {
         shared.clear();
-        for (id, weight) in &weights[note] {
+        for (id, weight) in about[note].words {
             let holders = holders.entry(*id).or_default();
             for &other in holders.iter() {
-                *shared.entry(other).or_default() += weight * weights[loose[other]][id];
+                *shared.entry(other).or_default() += weight * about[loose[other]].words[id];
             }
             holders.push(position);
         }
         pairs.extend(
             shared
                 .iter()
-                .filter(|(_, alike)| **alike >= ALIKE)
+                .filter(|(_, alike)| **alike >= BY_WORDS.pair)
                 .map(|(&other, &alike)| (alike, other, position)),
         );
     }
+    pairs
+}
+
+fn pairs_by_meaning(loose: &[usize], about: &[About]) -> Vec<(f32, usize, usize)> {
+    let meanings: Vec<&[f32]> = loose.iter().filter_map(|note| about[*note].meaning).collect();
+    let mut pairs = Vec::new();
+    for (position, meaning) in meanings.iter().enumerate() {
+        let mut near: Vec<(f32, usize, usize)> = meanings[..position]
+            .iter()
+            .enumerate()
+            .map(|(other, theirs)| (meaning::alike(meaning, theirs), other, position))
+            .filter(|(alike, ..)| *alike >= BY_MEANING.pair)
+            .collect();
+        if near.len() > NEIGHBOURS {
+            near.select_nth_unstable_by(NEIGHBOURS, |a, b| b.0.total_cmp(&a.0));
+            near.truncate(NEIGHBOURS);
+        }
+        pairs.append(&mut near);
+    }
+    pairs
+}
+
+/// Sorts loose notes into clusters: the most alike pairs join first, and clusters merge only while
+/// they are alike as a whole, so a chain of unrelated notes can't form one big group.
+fn cluster(loose: &[usize], about: &[About], by_meaning: bool) -> Vec<Vec<usize>> {
+    let (mut pairs, limits) = if by_meaning {
+        (pairs_by_meaning(loose, about), BY_MEANING)
+    } else {
+        (pairs_by_words(loose, about), BY_WORDS)
+    };
     pairs.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| (a.1, a.2).cmp(&(b.1, b.2))));
 
     let mut cluster_of: Vec<usize> = (0..loose.len()).collect();
+    // Members are positions in `loose`.
     let mut clusters: Vec<(Vec<usize>, Topic)> = loose
         .iter()
-        .map(|&note| {
+        .enumerate()
+        .map(|(position, &note)| {
             let mut topic = Topic::default();
-            topic.add(&weights[note]);
-            (vec![note], topic)
+            topic.add(about[note]);
+            (vec![position], topic)
         })
         .collect();
-    let position_of: HashMap<usize, usize> =
-        loose.iter().enumerate().map(|(position, &note)| (note, position)).collect();
     let mut refused: HashSet<(usize, usize, usize)> = HashSet::new();
     for (_, a, b) in pairs {
         let (a, b) = (cluster_of[a], cluster_of[b]);
@@ -235,25 +308,35 @@ fn cluster(loose: &[usize], weights: &[Words]) -> Vec<Vec<usize>> {
         if refused.contains(&(into, from, size)) {
             continue;
         }
-        if clusters[into].1.like_topic(&clusters[from].1) < ALIKE {
+        if clusters[into].1.like_topic(&clusters[from].1) < limits.alike {
             refused.insert((into, from, size));
             continue;
         }
         let (members, _) = std::mem::take(&mut clusters[from]);
-        for note in members {
-            cluster_of[position_of[&note]] = into;
-            clusters[into].0.push(note);
-            clusters[into].1.add(&weights[note]);
+        for position in members {
+            cluster_of[position] = into;
+            clusters[into].0.push(position);
+            clusters[into].1.add(about[loose[position]]);
         }
     }
 
     let mut found: Vec<Vec<usize>> = clusters
         .into_iter()
-        .map(|(members, _)| members)
-        .filter(|members| members.len() >= SMALLEST_GROUP)
+        .map(|(members, _)| members.into_iter().map(|position| loose[position]).collect())
+        .filter(|members: &Vec<usize>| members.len() >= SMALLEST_GROUP)
         .collect();
     found.sort_by_key(|members| (std::cmp::Reverse(members.len()), members[0]));
     found
+}
+
+/// The topic most like a note, if it is like it enough.
+fn best_topic(topics: &HashMap<i64, Topic>, note: About, enough: f32) -> Option<i64> {
+    topics
+        .iter()
+        .map(|(group, topic)| (topic.like(note), *group))
+        .filter(|(alike, _)| *alike >= enough)
+        .max_by(|a, b| a.0.total_cmp(&b.0).then_with(|| b.1.cmp(&a.1)))
+        .map(|(_, group)| group)
 }
 
 fn step() -> (f64, f64) {
@@ -331,19 +414,40 @@ fn middle(cells: &[Cell]) -> Cell {
     ((sum.0 / count).round() as i32, (sum.1 / count).round() as i32)
 }
 
-/// Names a group after the words that set it apart.
-fn title(topic: &Topic, members: &[usize], weights: &[Words], spelling: &[String]) -> String {
-    let shared = |id: &u32| members.iter().filter(|note| weights[**note].contains_key(id)).count();
-    let mut words: Vec<(u32, f32)> = topic.sum.iter().map(|(id, weight)| (*id, *weight)).collect();
+/// Letters that English doesn't have, and that few Turkish notes go without.
+fn is_turkish(text: &str) -> bool {
+    text.contains(['ı', 'İ', 'ğ', 'Ğ', 'ş', 'Ş', 'ç', 'Ç', 'ö', 'Ö', 'ü', 'Ü'])
+}
+
+/// Whether a label already has this word, such as "Guitars" in "Guitar" or "app" in "App ideas".
+fn label_says(label: &str, word: &str) -> bool {
+    let singular = |word: &str| word.to_lowercase().trim_end_matches('s').to_string();
+    label.split(' ').any(|part| singular(part) == singular(word))
+}
+
+/// Names a group after what it is about and the words that set it apart.
+fn title(topic: &Topic, members: &[usize], about: &[About], spelling: &[String]) -> String {
+    let holders = |id: &u32| members.iter().filter(|note| about[**note].words.contains_key(id)).count();
+    let mut words: Vec<(u32, f32)> = topic.words.iter().map(|(id, weight)| (*id, *weight)).collect();
     words.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     let needed = members.len().min(2);
-    let named: Vec<&str> = words
+    let mut names: Vec<&str> = words
         .iter()
-        .filter(|(id, _)| shared(id) >= needed)
+        .filter(|(id, _)| holders(id) >= needed)
         .take(2)
         .map(|(id, _)| spelling[*id as usize].as_str())
         .collect();
-    let title = named.join(", ");
+    if !topic.meaning.is_empty() {
+        let (english, turkish, fits) = meaning::label(&meaning::unit(topic.meaning.clone()));
+        let in_turkish = members.iter().filter(|note| about[**note].turkish).count();
+        let label = if in_turkish * 2 > members.len() { turkish } else { english };
+        if fits >= LABEL_FITS || names.is_empty() {
+            names.retain(|name| !label_says(english, name) && !label_says(turkish, name));
+            names.truncate(1);
+            names.insert(0, label);
+        }
+    }
+    let title = names.join(", ");
     let mut characters = title.chars();
     match characters.next() {
         Some(first) => first.to_uppercase().chain(characters).collect(),
@@ -351,13 +455,24 @@ fn title(topic: &Topic, members: &[usize], weights: &[Words], spelling: &[String
     }
 }
 
-pub fn arrange(items: &[Item]) -> Arrangement {
+/// By meaning, a note whose meaning is not known yet waits among the loose notes.
+pub fn arrange(items: &[Item], by_meaning: bool) -> Arrangement {
+    let limits = if by_meaning { BY_MEANING } else { BY_WORDS };
     let (weights, spelling) = weigh(items);
+    let about: Vec<About> = items
+        .iter()
+        .zip(&weights)
+        .map(|(item, words)| About {
+            words,
+            meaning: item.meaning.as_deref().filter(|_| by_meaning),
+            turkish: is_turkish(&item.content),
+        })
+        .collect();
     let mut topics: HashMap<i64, Topic> = HashMap::new();
     let mut members: HashMap<Option<i64>, Vec<usize>> = HashMap::new();
     for (note, item) in items.iter().enumerate() {
         if let Some(Place { group: Some(group), .. }) = item.place {
-            topics.entry(group).or_default().add(&weights[note]);
+            topics.entry(group).or_default().add(about[note]);
         }
     }
 
@@ -366,7 +481,7 @@ pub fn arrange(items: &[Item]) -> Arrangement {
     for (note, item) in items.iter().enumerate() {
         match item.place {
             Some(Place { group: Some(group), .. })
-                if !item.changed || topics[&group].like_others(&weights[note]) >= UNLIKE =>
+                if !item.changed || topics[&group].like_others(about[note]) >= limits.unlike =>
             {
                 members.entry(Some(group)).or_default().push(note);
             }
@@ -377,7 +492,7 @@ pub fn arrange(items: &[Item]) -> Arrangement {
         .iter()
         .filter_map(|(group, notes)| {
             let mut topic = Topic::default();
-            notes.iter().for_each(|note| topic.add(&weights[*note]));
+            notes.iter().for_each(|note| topic.add(about[*note]));
             Some(((*group)?, topic))
         })
         .collect();
@@ -398,24 +513,16 @@ pub fn arrange(items: &[Item]) -> Arrangement {
     // Existing groups take the notes that fit them.
     let mut joining: Vec<(usize, Option<i64>)> = Vec::new();
     let mut loose: Vec<usize> = Vec::new();
-    let mut known: Vec<i64> = topics.keys().copied().collect();
-    known.sort_unstable();
     for note in open {
-        let best = known
-            .iter()
-            .map(|group| (*group, topics[group].like(&weights[note])))
-            .fold(None, |best: Option<(i64, f32)>, next| match best {
-                Some(best) if best.1 >= next.1 => Some(best),
-                _ => Some(next),
-            });
-        match best {
-            Some((group, alike)) if alike >= ALIKE => joining.push((note, Some(group))),
-            _ => loose.push(note),
+        match best_topic(&topics, about[note], limits.alike) {
+            _ if by_meaning && about[note].meaning.is_none() => joining.push((note, None)),
+            Some(group) => joining.push((note, Some(group))),
+            None => loose.push(note),
         }
     }
     for (note, group) in &joining {
         if let Some(group) = group {
-            topics.entry(*group).or_default().add(&weights[*note]);
+            topics.entry(*group).or_default().add(about[*note]);
         }
     }
 
@@ -426,20 +533,33 @@ pub fn arrange(items: &[Item]) -> Arrangement {
         .max()
         .unwrap_or(0);
     let mut new_groups: Vec<(i64, usize)> = Vec::new();
-    for found in cluster(&loose, &weights) {
+    for found in cluster(&loose, &about, by_meaning) {
         next_group += 1;
         let topic = topics.entry(next_group).or_default();
-        found.iter().for_each(|note| topic.add(&weights[*note]));
+        found.iter().for_each(|note| topic.add(about[*note]));
         new_groups.push((next_group, found.len()));
         joining.extend(found.into_iter().map(|note| (note, Some(next_group))));
     }
     let grouped: HashSet<usize> = joining.iter().map(|(note, _)| *note).collect();
-    for note in loose.into_iter().filter(|note| !grouped.contains(note)) {
-        match items[note].place {
-            Some(Place { group: None, .. }) => members.entry(None).or_default().push(note),
-            _ => joining.push((note, None)),
+    let leftover: Vec<(usize, Option<i64>)> = loose
+        .into_iter()
+        .filter(|note| !grouped.contains(note))
+        .map(|note| (note, best_topic(&topics, about[note], limits.leftover)))
+        .collect();
+    for (note, group) in leftover {
+        if let Some(group) = group {
+            topics.entry(group).or_default().add(about[note]);
         }
+        joining.push((note, group));
     }
+    // Loose notes that stay loose stay where they are.
+    joining.retain(|(note, group)| {
+        let stays = group.is_none() && matches!(items[*note].place, Some(Place { group: None, .. }));
+        if stays {
+            members.entry(None).or_default().push(*note);
+        }
+        !stays
+    });
 
     // Loose notes that found a group give up their old cell.
     for (note, _) in &joining {
@@ -452,7 +572,8 @@ pub fn arrange(items: &[Item]) -> Arrangement {
         }
     }
 
-    // New groups start near the group they resemble most.
+    // New groups start near the group they resemble most, on the side towards the middle, so that
+    // the canvas grows evenly.
     let mut centres: HashMap<Option<i64>, Cell> =
         cells.iter().map(|(group, cells)| (*group, middle(cells))).collect();
     let mut result = Arrangement::default();
@@ -476,9 +597,12 @@ pub fn arrange(items: &[Item]) -> Arrangement {
             .iter()
             .filter(|(other, _)| **other != group && centres.contains_key(&Some(**other)))
             .map(|(other, topic)| (topic.like_topic(&topics[&group]), *other))
-            .filter(|(alike, _)| *alike > 0.02)
+            .filter(|(alike, _)| *alike > limits.near)
             .max_by(|a, b| a.0.total_cmp(&b.0).then_with(|| b.1.cmp(&a.1)))
-            .map_or((0, 0), |(_, other)| centres[&Some(other)]);
+            .map_or((0, 0), |(_, other)| {
+                let all: Vec<Cell> = centres.values().copied().collect();
+                middle(&[centres[&Some(other)], middle(&all)])
+            });
         let centre = grid.empty_area(near, size);
         centres.insert(Some(group), centre);
         for note in waiting.remove(&Some(group)).unwrap_or_default() {
@@ -502,7 +626,7 @@ pub fn arrange(items: &[Item]) -> Arrangement {
         .iter()
         .filter_map(|(group, topic)| {
             let members = members.get(&Some(*group))?;
-            Some((*group, title(topic, members, &weights, &spelling)))
+            Some((*group, title(topic, members, &about, &spelling)))
         })
         .collect();
     result
@@ -533,6 +657,7 @@ mod tests {
                 content: content.to_string(),
                 place: None,
                 changed: false,
+                meaning: None,
             })
             .collect()
     }
@@ -551,7 +676,7 @@ mod tests {
 
     fn sample() -> Vec<Item> {
         let mut notes = items(&[&GARDEN[..], &TRIP[..], &["Call the dentist"]].concat());
-        let arrangement = arrange(&notes);
+        let arrangement = arrange(&notes, false);
         apply(&mut notes, &arrangement);
         notes
     }
@@ -570,7 +695,7 @@ mod tests {
     #[test]
     fn names_groups_after_their_words() {
         let notes = sample();
-        let titles = arrange(&notes).titles;
+        let titles = arrange(&notes, false).titles;
         assert!(titles[&group(&notes, 0).unwrap()].to_lowercase().contains("garden"));
         assert!(titles[&group(&notes, 4).unwrap()].contains("Lisbon"));
     }
@@ -583,19 +708,20 @@ mod tests {
             content: "Water the garden plants".into(),
             place: None,
             changed: false,
+            meaning: None,
         });
-        let arrangement = arrange(&notes);
+        let arrangement = arrange(&notes, false);
         assert_eq!(arrangement.placed.len(), 1);
         assert_eq!(arrangement.placed[0].0, 99);
         assert_eq!(arrangement.placed[0].1.group, group(&notes, 0));
         apply(&mut notes, &arrangement);
-        assert!(arrange(&notes).placed.is_empty());
+        assert!(arrange(&notes, false).placed.is_empty());
     }
 
     #[test]
     fn loose_notes_form_a_group_once_there_are_enough() {
         let mut notes = items(&["Dentist appointment Tuesday", "Ask the dentist about price"]);
-        let arrangement = arrange(&notes);
+        let arrangement = arrange(&notes, false);
         apply(&mut notes, &arrangement);
         assert_eq!(group(&notes, 0), None);
         notes.push(Item {
@@ -603,8 +729,9 @@ mod tests {
             content: "Dentist phone number".into(),
             place: None,
             changed: false,
+            meaning: None,
         });
-        let arrangement = arrange(&notes);
+        let arrangement = arrange(&notes, false);
         apply(&mut notes, &arrangement);
         assert!(group(&notes, 0).is_some());
         assert!((1..3).all(|index| group(&notes, index) == group(&notes, 0)));
@@ -615,9 +742,9 @@ mod tests {
         let mut notes = sample();
         notes[0].content.push_str(" on Friday");
         notes[0].changed = true;
-        assert!(arrange(&notes).placed.is_empty());
+        assert!(arrange(&notes, false).placed.is_empty());
         notes[0].content = "Lisbon flights on Friday".into();
-        let arrangement = arrange(&notes);
+        let arrangement = arrange(&notes, false);
         assert_eq!(arrangement.placed.len(), 1);
         assert_eq!(arrangement.placed[0].1.group, group(&notes, 4));
     }
@@ -629,7 +756,7 @@ mod tests {
             .map(|index| format!("{} idea{} detail{}", topics[index % 5], index % 7, index))
             .collect();
         let mut notes = items(&contents.iter().map(String::as_str).collect::<Vec<_>>());
-        let arrangement = arrange(&notes);
+        let arrangement = arrange(&notes, false);
         apply(&mut notes, &arrangement);
         let cells: HashSet<Cell> = notes
             .iter()
@@ -666,14 +793,32 @@ mod tests {
             .collect();
         let mut notes = items(&contents.iter().map(String::as_str).collect::<Vec<_>>());
         let start = std::time::Instant::now();
-        let arrangement = arrange(&notes);
+        let arrangement = arrange(&notes, false);
         println!("first time: {:?}, {} groups", start.elapsed(), arrangement.titles.len());
         apply(&mut notes, &arrangement);
         let loose = notes.iter().filter(|item| item.place.unwrap().group.is_none()).count();
         println!("{loose} loose");
-        notes.push(Item { id: 0, content: contents[0].clone(), place: None, changed: false });
+        notes.push(Item { id: 0, content: contents[0].clone(), place: None, changed: false, meaning: None });
         let start = std::time::Instant::now();
-        arrange(&notes);
+        arrange(&notes, false);
         println!("one new note: {:?}", start.elapsed());
+
+        let topics: Vec<Vec<f32>> = (0..150)
+            .map(|_| (0..meaning::SIZE).map(|_| random(2000) as f32 / 1000.0 - 1.0).collect())
+            .collect();
+        for note in &mut notes {
+            let topic = &topics[random(150) as usize];
+            let mix = topic.iter().map(|number| number + random(3000) as f32 / 1000.0 - 1.5);
+            note.meaning = Some(meaning::unit(mix.collect()));
+            note.place = None;
+        }
+        let start = std::time::Instant::now();
+        let arrangement = arrange(&notes, true);
+        println!("by meaning: {:?}, {} groups", start.elapsed(), arrangement.titles.len());
+        apply(&mut notes, &arrangement);
+        notes[0].place = None;
+        let start = std::time::Instant::now();
+        arrange(&notes, true);
+        println!("one new note by meaning: {:?}", start.elapsed());
     }
 }

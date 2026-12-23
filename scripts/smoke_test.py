@@ -19,7 +19,7 @@ user32.FindWindowW.restype = ctypes.c_void_p
 user32.GetForegroundWindow.restype = ctypes.c_void_p
 user32.IsWindowVisible.argtypes = [ctypes.c_void_p]
 
-CTRL, SHIFT, ESCAPE, SPACE, MINUS = 0x11, 0x10, 0x1B, 0x20, 0xBD
+CTRL, SHIFT, ESCAPE, SPACE, MINUS, N = 0x11, 0x10, 0x1B, 0x20, 0xBD, 0x4E
 DATABASE = Path(os.environ["APPDATA"], "com.projectthread.desktop", "project-thread.sqlite")
 
 
@@ -92,13 +92,28 @@ def notes():
         connection.close()
 
 
-def placed():
+def number(query):
     connection = sqlite3.connect(DATABASE)
     try:
-        query = "SELECT count(*) FROM places WHERE group_id IS NOT NULL"
         return connection.execute(query).fetchone()[0]
     finally:
         connection.close()
+
+
+def placed():
+    return number("SELECT count(*) FROM places WHERE group_id IS NOT NULL")
+
+
+def by_meaning():
+    return number("SELECT count(*) FROM settings WHERE key = 'grouped_by'") == 1
+
+
+def memory(app, when):
+    parent = psutil.Process(app.pid)
+    used = sum(
+        process.memory_info().private for process in [parent, *parent.children(recursive=True)]
+    )
+    print(f"private memory {when}: {used / 2**20:.0f} MB", flush=True)
 
 
 def screenshot(name):
@@ -120,11 +135,7 @@ def main():
     time.sleep(8)
     if visible():
         sys.exit("FAILED: the window showed even though the app was started hidden")
-    memory = sum(
-        process.memory_info().private
-        for process in [psutil.Process(app.pid), *psutil.Process(app.pid).children(recursive=True)]
-    )
-    print(f"private memory while hidden: {memory / 2**20:.0f} MB", flush=True)
+    memory(app, "while hidden")
 
     press(CTRL, SHIFT, SPACE)
     wait("shortcut to page in front", in_front)
@@ -165,6 +176,25 @@ def main():
     subprocess.run([executable], timeout=20, check=False)
     if app.poll() is not None:
         sys.exit("FAILED: a second launch closed the first one")
+
+    wait("language model fetched and notes grouped by meaning", by_meaning, seconds=240)
+    press(CTRL, N)
+    write("tulips and roses in the flower beds")
+    time.sleep(3)
+    memory(app, "while writing, with the language model")
+    screenshot("matches by meaning")
+    press(CTRL, MINUS)
+    wait("a note that shares no words joins the group", lambda: placed() == 4)
+    time.sleep(1)
+    screenshot("canvas by meaning")
+    press(ESCAPE)
+    time.sleep(0.5)
+    press(ESCAPE)
+    wait("Esc hides the page with the language model loaded", lambda: not visible())
+    time.sleep(75)
+    memory(app, "a minute after hiding")
+    press(CTRL, SHIFT, SPACE)
+    wait("shortcut to page in front after a rest", in_front)
     app.kill()
 
 

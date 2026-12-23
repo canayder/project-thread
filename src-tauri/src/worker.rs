@@ -1,0 +1,207 @@
+//! Works out what notes are about and arranges them, on a thread of its own.
+//!
+//! The model is only in memory while there is something for it to do, or while the page is open
+//! and may ask for matching notes.
+
+use crate::meaning::{Meaning, Model};
+use crate::{arrange, model_files, notes, AppState};
+use rusqlite::Connection;
+use std::error::Error;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::Mutex;
+use std::thread;
+use std::time::Duration;
+use tauri::{AppHandle, Emitter, Manager};
+
+/// Work starts once nothing has changed for this long, so it stays out of the way of typing.
+const QUIET: Duration = Duration::from_millis(800);
+/// The model leaves memory after this long with nothing to do and the window hidden.
+const IDLE: Duration = Duration::from_secs(60);
+/// Lets the app finish opening before anything else starts.
+const AFTER_START: Duration = Duration::from_secs(5);
+/// Matching looks at this many characters before the end, which is where someone is writing.
+const RECENT: usize = 400;
+
+pub struct Worker {
+    /// A connection of its own, so that reading every note never holds up a save. Holding it also
+    /// keeps two runs from placing the same note.
+    connection: Mutex<Connection>,
+    model: Mutex<Option<Model>>,
+    /// Someone is writing, so arranging can wait until they are done.
+    writing: AtomicBool,
+    wake: Sender<()>,
+}
+
+type Fallible<T> = Result<T, Box<dyn Error + Send + Sync>>;
+
+impl Worker {
+    pub fn new(connection: Connection) -> (Worker, Receiver<()>) {
+        let (wake, wakes) = channel();
+        let worker = Worker {
+            connection: Mutex::new(connection),
+            model: Mutex::new(None),
+            writing: AtomicBool::new(false),
+            wake,
+        };
+        (worker, wakes)
+    }
+
+    /// Says that notes changed, or that they are about to be looked at.
+    pub fn wake(&self, writing: bool) {
+        self.writing.store(writing, Ordering::Relaxed);
+        let _ = self.wake.send(());
+    }
+
+    /// What the end of `text` is about, if the model is ready to say so at once.
+    pub fn meaning(&self, text: &str) -> Option<Meaning> {
+        let start = text.char_indices().rev().nth(RECENT).map_or(0, |(index, _)| index);
+        self.model.try_lock().ok()?.as_mut()?.meaning(&text[start..]).ok()
+    }
+
+    /// Gives new notes a place before the canvas shows. If the worker is busy it does so itself,
+    /// and tells the canvas.
+    pub fn arrange_now(&self) -> Result<(), String> {
+        match self.connection.try_lock() {
+            Ok(connection) => arrange(&connection, false).map(|_| ()).map_err(|error| error.to_string()),
+            Err(_) => Ok(()),
+        }
+    }
+
+    fn with<T>(&self, action: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Fallible<T> {
+        let connection = self.connection.lock().map_err(|error| error.to_string())?;
+        Ok(action(&connection)?)
+    }
+
+    /// Works out the meaning of every note that needs it.
+    fn read_notes(&self, files: &Files) -> Fallible<()> {
+        while let Some((note, modified_at)) =
+            self.with(|connection| notes::without_meaning(connection, 1))?.pop()
+        {
+            if self.model.lock().map_err(|error| error.to_string())?.is_none() {
+                // Loaded before taking the lock, so that matching doesn't wait for it.
+                let model = Model::load(&files.model, &files.library)?;
+                *self.model.lock().map_err(|error| error.to_string())? = Some(model);
+            }
+            let meaning = match self.model.lock().map_err(|error| error.to_string())?.as_mut() {
+                Some(model) => model.meaning(&note.content)?,
+                None => continue,
+            };
+            self.with(|connection| {
+                notes::save_meaning(connection, note.id, &modified_at, &meaning)
+            })?;
+        }
+        Ok(())
+    }
+
+    fn unload(&self) {
+        if let Ok(mut model) = self.model.lock() {
+            *model = None;
+        }
+    }
+
+    fn loaded(&self) -> bool {
+        self.model.lock().is_ok_and(|model| model.is_some())
+    }
+}
+
+/// Gives new and changed notes a place. Returns whether anything was arranged.
+fn arrange(connection: &Connection, afresh: bool) -> rusqlite::Result<bool> {
+    let Some(waiting) = notes::to_arrange(connection, afresh)? else {
+        return Ok(false);
+    };
+    let arrangement = arrange::arrange(&waiting.items, waiting.by_meaning);
+    notes::save_arrangement(connection, &arrangement, &waiting)?;
+    Ok(true)
+}
+
+pub struct Files {
+    /// The folder that holds the model.
+    pub model: PathBuf,
+    /// ONNX Runtime, which runs the model.
+    pub library: PathBuf,
+}
+
+impl Files {
+    pub fn locate(app: &AppHandle) -> tauri::Result<Files> {
+        let library = if cfg!(windows) {
+            app.path().resource_dir()?.join("onnxruntime.dll")
+        } else {
+            // Only for trying the app out while working on it.
+            std::env::var_os("ORT_DYLIB_PATH").unwrap_or_default().into()
+        };
+        Ok(Files { model: app.path().app_local_data_dir()?.join(model_files::VERSION), library })
+    }
+}
+
+pub fn start(app: &AppHandle, wakes: Receiver<()>, files: Files) {
+    let folder = files.model.clone();
+    let handle = app.clone();
+    thread::spawn(move || {
+        thread::sleep(AFTER_START);
+        fetch_model(&handle, &folder);
+    });
+    let handle = app.clone();
+    thread::spawn(move || work(&handle, &wakes, &files));
+}
+
+/// Tries until it works, because the computer may be offline for a while.
+fn fetch_model(app: &AppHandle, folder: &std::path::Path) {
+    let mut wait = Duration::from_secs(60);
+    while let Err(error) = model_files::fetch(folder) {
+        eprintln!("Could not fetch the language model: {error}");
+        thread::sleep(wait);
+        wait = (wait * 2).min(Duration::from_secs(3600));
+    }
+    let _ = app.state::<AppState>().worker.wake.send(());
+}
+
+fn work(app: &AppHandle, wakes: &Receiver<()>, files: &Files) {
+    let worker = &app.state::<AppState>().worker;
+    // Without a working model, notes stay grouped by their words.
+    let mut works = true;
+    loop {
+        let woken = if worker.loaded() {
+            wakes.recv_timeout(IDLE)
+        } else {
+            wakes.recv().map_err(|_| RecvTimeoutError::Disconnected)
+        };
+        match woken {
+            Ok(()) => while wakes.recv_timeout(QUIET).is_ok() {},
+            Err(RecvTimeoutError::Timeout) => {
+                let window = app.get_webview_window("main");
+                if !window.is_some_and(|window| window.is_visible().unwrap_or(false)) {
+                    worker.unload();
+                }
+                continue;
+            }
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+        let mut all_read = false;
+        if works && model_files::ready(&files.model) {
+            match worker.read_notes(files) {
+                Ok(()) => all_read = true,
+                Err(error) => {
+                    eprintln!("Could not read notes by meaning: {error}");
+                    works = false;
+                }
+            }
+        }
+        let arranged = worker.with(|connection| {
+            // The first time every note has been read, the canvas moves from words to meaning.
+            let afresh = all_read && !notes::by_meaning(connection)?;
+            if worker.writing.load(Ordering::Relaxed) && !afresh {
+                return Ok(false);
+            }
+            arrange(connection, afresh)
+        });
+        match arranged {
+            Ok(true) => {
+                let _ = app.emit("arranged", ());
+            }
+            Ok(false) => {}
+            Err(error) => eprintln!("Could not arrange the notes: {error}"),
+        }
+    }
+}

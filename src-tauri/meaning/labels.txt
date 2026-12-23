@@ -1,0 +1,97 @@
+Garden|Bahçe
+Travel|Seyahat
+Flights|Uçuşlar
+Hotels|Oteller
+Holiday|Tatil
+Cooking|Yemek
+Recipes|Tarifler
+Food|Yiyecek
+Restaurants|Restoranlar
+Coffee|Kahve
+Health|Sağlık
+Fitness|Spor
+Running|Koşu
+Cycling|Bisiklet
+Football|Futbol
+Doctor|Doktor
+Dentist|Diş hekimi
+Medicine|İlaçlar
+Sleep|Uyku
+Appointments|Randevular
+Work|İş
+Meetings|Toplantılar
+Clients|Müşteriler
+Career|Kariyer
+Job search|İş arama
+Business|Şirket
+Marketing|Pazarlama
+Sales|Satış
+Money|Para
+Budget|Bütçe
+Savings|Birikim
+Investing|Yatırım
+Bills|Faturalar
+Invoices|Faturalar
+Tax|Vergi
+Insurance|Sigorta
+Mortgage|Konut kredisi
+Home|Ev
+Kitchen|Mutfak
+Renovation|Tadilat
+Repairs|Tamirat
+Cleaning|Temizlik
+Moving house|Taşınma
+Family|Aile
+Children|Çocuklar
+Baby|Bebek
+Friends|Arkadaşlar
+Birthdays|Doğum günleri
+Gifts|Hediyeler
+Shopping|Alışveriş
+Groceries|Market
+Pets|Evcil hayvanlar
+Car|Araba
+Trains|Trenler
+Books|Kitaplar
+Writing|Yazı
+Films|Filmler
+TV series|Diziler
+Podcasts|Podcastler
+Music|Müzik
+Guitar|Gitar
+Piano|Piyano
+Art|Sanat
+Photography|Fotoğraf
+Games|Oyunlar
+Knitting|Örgü
+Woodwork|Ahşap işleri
+Camping|Kamp
+School|Okul
+Study|Ders
+Languages|Diller
+Research|Araştırma
+Design|Tasarım
+Software|Yazılım
+App ideas|Uygulama fikirleri
+Website|Web sitesi
+Technology|Teknoloji
+Artificial intelligence|Yapay zekâ
+Science|Bilim
+Nature|Doğa
+Weather|Hava durumu
+Wedding|Düğün
+Party|Parti
+Events|Etkinlikler
+Fashion|Moda
+Beauty|Güzellik
+Mental health|Ruh sağlığı
+Religion|Din
+Politics|Siyaset
+History|Tarih
+Law|Hukuk
+Documents|Belgeler
+Passwords|Şifreler
+Quotes|Alıntılar
+Goals|Hedefler
+Volunteering|Gönüllülük
+Dreams|Rüyalar
