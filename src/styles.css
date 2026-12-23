@@ -50,7 +50,8 @@ textarea {
 }
 
 .close,
-.all {
+.all,
+.new {
   float: right;
   width: 44px;
   height: 36px;
@@ -58,11 +59,11 @@ textarea {
   opacity: 0;
 }
 
-.page:hover :is(.close, .all) {
+.page:hover :is(.close, .all, .new) {
   opacity: 1;
 }
 
-:is(.close, .all):hover {
+:is(.close, .all, .new):hover {
   background: var(--hover);
 }
 
