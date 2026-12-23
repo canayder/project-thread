@@ -235,9 +235,11 @@ export default function App() {
       }
 
       if (event.isComposing) return;
+      // With Caps Lock on, letters arrive as capitals.
+      const key = event.key.toLowerCase();
       if (canvas) {
         if (event.key === "Escape") return handle(() => open(page.current));
-        if (event.ctrlKey && !event.altKey && event.key === "n") return handle(newNote);
+        if (event.ctrlKey && !event.altKey && key === "n") return handle(newNote);
         return;
       }
       if (event.key === "Escape") return handle(putAway);
@@ -262,9 +264,9 @@ export default function App() {
       const match = matches[Number(event.key) - 1];
       if (match) return handle(() => switchTo(() => invoke("read_note", { id: match.id })));
       if (event.key === "-") return handle(zoomOut);
-      if (event.key === "n") return handle(newNote);
-      if (event.key === "d") return handle(deleteNote);
-      if (event.key === "z" && deletedId !== null && !text) {
+      if (key === "n") return handle(newNote);
+      if (key === "d") return handle(deleteNote);
+      if (key === "z" && deletedId !== null && !text) {
         return handle(() => undoDelete(deletedId));
       }
     }
@@ -306,6 +308,18 @@ export default function App() {
             </svg>
           </button>
         )}
+        <button
+          aria-label="New note"
+          className="new"
+          onClick={() => void newNote()}
+          tabIndex={-1}
+          title="New note (Ctrl+N)"
+          type="button"
+        >
+          <svg aria-hidden="true" height="12" viewBox="0 0 12 12" width="12">
+            <path d="M6 1v10M1 6h10" stroke="currentColor" strokeLinecap="round" />
+          </svg>
+        </button>
       </div>
 
       <textarea
