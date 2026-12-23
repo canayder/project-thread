@@ -36,6 +36,32 @@ def write(text):
         time.sleep(0.01)
 
 
+def describe(window):
+    title, kind = ctypes.create_unicode_buffer(200), ctypes.create_unicode_buffer(200)
+    process = ctypes.c_ulong()
+    user32.GetWindowTextW(ctypes.c_void_p(window), title, 200)
+    user32.GetClassNameW(ctypes.c_void_p(window), kind, 200)
+    user32.GetWindowThreadProcessId(ctypes.c_void_p(window), ctypes.byref(process))
+    name = psutil.Process(process.value).name() if psutil.pid_exists(process.value) else "gone"
+    shown = "shown" if user32.IsWindowVisible(window) else "hidden"
+    return f"{window} {title.value!r} class={kind.value!r} process={name}:{process.value} {shown}"
+
+
+def explain():
+    """Prints the windows involved, because a failure can't be reproduced off Windows."""
+    front = user32.GetForegroundWindow()
+    print("in front:", describe(front) if front else "nothing", flush=True)
+    windows = []
+    callback = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+    user32.EnumWindows(callback(lambda window, _: windows.append(window) or True), None)
+    for window in windows:
+        line = describe(window)
+        if "project-thread" in line or line.endswith("shown"):
+            print("window:", line, flush=True)
+    held = [key for key in range(1, 255) if user32.GetAsyncKeyState(key) & 0x8000]
+    print("keys held:", held, flush=True)
+
+
 def visible():
     window = user32.FindWindowW(None, "Project Thread")
     return bool(window and user32.IsWindowVisible(window))
@@ -51,6 +77,7 @@ def wait(what, condition, seconds=20):
     while not condition():
         if time.perf_counter() - start > seconds:
             screenshot("failure")
+            explain()
             sys.exit(f"FAILED: {what} did not happen within {seconds} s")
         time.sleep(0.002)
     elapsed = (time.perf_counter() - start) * 1000
