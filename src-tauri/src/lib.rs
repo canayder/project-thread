@@ -168,6 +168,10 @@ fn show(app: &AppHandle) {
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
+        if std::env::var("PROBE").is_ok_and(|variant| variant == "focus") {
+            let webview: &tauri::Webview = window.as_ref();
+            let _ = webview.set_focus();
+        }
     }
 }
 
