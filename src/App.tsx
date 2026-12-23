@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { flushSync } from "react-dom";
 import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useRef, useState } from "react";
 import Canvas from "./Canvas";
@@ -63,18 +64,19 @@ export default function App() {
     // Catches anything typed while the last save was finishing.
     void attempt(() => save(page.current));
     page.current = next;
-    setText(next.text);
-    setMatches([]);
-    setDeletedId(null);
-    setError("");
-    setCanvas(null);
-    requestAnimationFrame(() => {
-      const element = editor.current;
-      if (!element) return;
-      element.focus();
-      element.setSelectionRange(next.text.length, next.text.length);
-      element.scrollTop = element.scrollHeight;
+    // Drawn and focused at once, or a letter typed straight after a shortcut would be lost.
+    flushSync(() => {
+      setText(next.text);
+      setMatches([]);
+      setDeletedId(null);
+      setError("");
+      setCanvas(null);
     });
+    const element = editor.current;
+    if (!element) return;
+    element.focus();
+    element.setSelectionRange(next.text.length, next.text.length);
+    element.scrollTop = element.scrollHeight;
   }, [attempt, save]);
 
   const putAway = useCallback(
