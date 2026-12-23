@@ -50,6 +50,20 @@ jobs:
       - name: Build Windows installers
         run: npm run tauri build
 
+      - name: Try the built app
+        if: github.event.action != 'closed'
+        run: |
+          pip install pillow psutil
+          python scripts/smoke_test.py src-tauri/target/release/project-thread.exe screenshots
+
+      - name: Keep the screenshots
+        if: always() && github.event.action != 'closed'
+        uses: actions/upload-artifact@v4
+        with:
+          name: screenshots
+          path: screenshots
+          if-no-files-found: ignore
+
       - name: Publish GitHub release
         if: github.event.action == 'closed' && github.event.pull_request.merged == true
         uses: softprops/action-gh-release@v2

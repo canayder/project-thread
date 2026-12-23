@@ -12,12 +12,16 @@
   "app": {
     "windows": [
       {
+        "label": "main",
         "title": "Project Thread",
-        "width": 960,
-        "height": 720,
-        "minWidth": 740,
-        "minHeight": 560,
-        "center": true
+        "width": 680,
+        "height": 520,
+        "minWidth": 360,
+        "minHeight": 260,
+        "center": true,
+        "visible": false,
+        "decorations": false,
+        "shadow": true
       }
     ],
     "security": {
@@ -26,7 +30,12 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["msi", "nsis"],
-    "icon": ["icons/icon.ico"]
+    "targets": [
+      "msi",
+      "nsis"
+    ],
+    "icon": [
+      "icons/icon.ico"
+    ]
   }
 }
