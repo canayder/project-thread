@@ -1,5 +1,6 @@
 use crate::arrange::{Arrangement, Item, Place};
 use crate::meaning::{self, Meaning};
+use crate::links::{self, Outcome, Page, Pages};
 use crate::model_files;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::Serialize;
@@ -117,6 +118,25 @@ pub fn initialize(connection: &Connection) -> rusqlite::Result<()> {
              COMMIT;",
         )?;
     }
+    if version < 5 {
+        connection.execute_batch(
+            "BEGIN;
+             -- What the pages behind links say. The title is empty when a page could not be read,
+             -- and again_at says when to try again, if ever.
+             CREATE TABLE links (
+                 link TEXT PRIMARY KEY,
+                 title TEXT NOT NULL,
+                 summary TEXT NOT NULL,
+                 tries INTEGER NOT NULL,
+                 again_at TEXT
+             );
+             -- Notes with links were read without their pages.
+             DELETE FROM meanings
+             WHERE note_id IN (SELECT id FROM notes WHERE content LIKE '%http%');
+             PRAGMA user_version = 5;
+             COMMIT;",
+        )?;
+    }
     Ok(())
 }
 
@@ -224,7 +244,8 @@ fn match_query(text: &str) -> Option<String> {
     (!terms.is_empty()).then(|| terms.join(" OR "))
 }
 
-/// Earlier notes about the same thing as `text`, best match first. Without its meaning, only
+/// Earlier notes about the same thing as `text`, best match first, with page titles in place of
+/// links. Without its meaning, only
 /// notes that share words with it are found.
 pub fn matching(
     connection: &Connection,
@@ -279,11 +300,108 @@ pub fn matching(
             ranked
         }
     };
+    let pages = pages(connection)?;
     ranked
         .into_iter()
         .take(limit)
         .filter_map(|id| read(connection, id).transpose())
+        .map(|note| {
+            let note = note?;
+            Ok(Note { content: links::with_titles(&note.content, &pages), ..note })
+        })
         .collect()
+}
+
+/// What is known about the pages behind links.
+pub fn pages(connection: &Connection) -> rusqlite::Result<Pages> {
+    connection
+        .prepare_cached("SELECT link, title, summary FROM links WHERE title <> ''")?
+        .query_map([], |row| {
+            Ok((row.get(0)?, Page { title: row.get(1)?, summary: row.get(2)? }))
+        })?
+        .collect()
+}
+
+fn linked(connection: &Connection, writing: bool) -> rusqlite::Result<Vec<String>> {
+    let contents = connection
+        .prepare_cached(
+            "SELECT content FROM notes WHERE deleted_at IS NULL AND content LIKE '%http%'
+             ORDER BY modified_at DESC",
+        )?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    let mut seen = HashSet::new();
+    let mut links: Vec<String> =
+        contents.iter().flat_map(|content| links::in_text(content, writing)).collect();
+    links.retain(|link| seen.insert(link.clone()));
+    Ok(links)
+}
+
+/// Links whose pages should be read now, latest note first. While someone is writing, a link at
+/// the end of a note is left out, because it may be half typed.
+pub fn links_to_read(connection: &Connection, writing: bool) -> rusqlite::Result<Vec<String>> {
+    let links = linked(connection, writing)?;
+    if links.is_empty() {
+        return Ok(links);
+    }
+    let settled: HashSet<String> = connection
+        .prepare_cached(&format!(
+            "SELECT link FROM links WHERE again_at IS NULL OR again_at > {NOW}"
+        ))?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(links.into_iter().filter(|link| !settled.contains(link)).collect())
+}
+
+/// Keeps what a page says, and has the notes that link to it read and placed again.
+pub fn save_page(connection: &Connection, link: &str, outcome: &Outcome) -> rusqlite::Result<()> {
+    let change = connection.unchecked_transaction()?;
+    let nothing = Page::default();
+    let page = if let Outcome::Read(page) = outcome { page } else { &nothing };
+    // A busy site is tried again after 2 minutes, then 4, 8 and so on.
+    let tries: u32 = change
+        .query_row("SELECT tries FROM links WHERE link = ?1", [link], |row| row.get(0))
+        .optional()?
+        .unwrap_or(0);
+    let again = (*outcome == Outcome::Unreachable && tries < 10)
+        .then(|| format!("+{} minutes", 2 << tries));
+    change.execute(
+        "INSERT INTO links (link, title, summary, tries, again_at) VALUES (?1, ?2, ?3, 1,
+             CASE WHEN ?4 IS NOT NULL THEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?4) END)
+         ON CONFLICT (link) DO UPDATE
+         SET title = excluded.title, summary = excluded.summary, tries = tries + 1,
+             again_at = excluded.again_at",
+        params![link, page.title, page.summary, again],
+    )?;
+    if matches!(outcome, Outcome::Read(_)) {
+        let notes = change
+            .prepare("SELECT id, content FROM notes WHERE instr(content, ?1) > 0")?
+            .query_map([link], note)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for Note { id, content } in notes {
+            change.execute("DELETE FROM meanings WHERE note_id = ?1", [id])?;
+            if links::is_only_links(&content) {
+                // Its place was a guess from the address alone.
+                change.execute("DELETE FROM places WHERE note_id = ?1", [id])?;
+            } else {
+                change.execute("UPDATE places SET seen_at = '' WHERE note_id = ?1", [id])?;
+            }
+        }
+    }
+    change.commit()
+}
+
+/// Forgets pages that no note links to any more.
+pub fn forget_unused_links(connection: &Connection) -> rusqlite::Result<()> {
+    let used: HashSet<String> = linked(connection, false)?.into_iter().collect();
+    let known = connection
+        .prepare("SELECT link FROM links")?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    for link in known.iter().filter(|link| !used.contains(*link)) {
+        connection.execute("DELETE FROM links WHERE link = ?1", [link])?;
+    }
+    Ok(())
 }
 
 /// Notes whose meaning is unknown or out of date, latest first, each with its modified_at.
@@ -360,6 +478,7 @@ pub fn to_arrange(connection: &Connection, afresh: bool) -> rusqlite::Result<Opt
     if !waiting && !afresh {
         return Ok(None);
     }
+    let pages = pages(connection)?;
     let mut seen = HashMap::new();
     let items = connection
         .prepare(
@@ -388,7 +507,8 @@ pub fn to_arrange(connection: &Connection, afresh: bool) -> rusqlite::Result<Opt
                 seen.insert(id, modified_at);
             }
             let meaning = row.get_ref(8)?.as_blob_or_null()?.map(meaning::from_bytes);
-            Ok(Item { id, content: row.get(1)?, place, changed, meaning })
+            let content = links::with_pages(&row.get::<_, String>(1)?, &pages);
+            Ok(Item { id, content, place, changed, meaning })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(Some(ToArrange { items, by_meaning, seen }))
@@ -442,17 +562,22 @@ pub struct Canvas {
     pub titles: HashMap<i64, String>,
 }
 
+/// As much of a note as fits on its card, in characters.
+const CARD_TEXT: usize = 240;
+
 pub fn canvas(connection: &Connection) -> rusqlite::Result<Canvas> {
+    let pages = pages(connection)?;
     let cards = connection
         .prepare(
-            "SELECT n.id, substr(trim(n.content, char(9, 10, 13, 32)), 1, 240), p.group_id, p.x, p.y
+            "SELECT n.id, substr(trim(n.content, char(9, 10, 13, 32)), 1, 2000), p.group_id, p.x, p.y
              FROM notes n JOIN places p ON p.note_id = n.id
              WHERE n.deleted_at IS NULL ORDER BY n.id",
         )?
         .query_map([], |row| {
+            let text = links::with_titles(row.get_ref(1)?.as_str()?, &pages);
             Ok(Card {
                 id: row.get(0)?,
-                text: row.get(1)?,
+                text: text.chars().take(CARD_TEXT).collect(),
                 group: row.get(2)?,
                 x: row.get(3)?,
                 y: row.get(4)?,
@@ -660,6 +785,43 @@ mod tests {
         set_setting(&connection, "model", "another")?;
         use_model(&connection)?;
         assert_eq!(without_meaning(&connection, 9)?.len(), 5);
+        Ok(())
+    }
+
+    #[test]
+    fn a_link_counts_as_the_page_behind_it() -> TestResult {
+        let link = "https://a.com/x7";
+        let connection =
+            notebook(&["Lisbon hotel", "Lisbon flights", "Lisbon tram", link, "Read https://b.com"])?;
+        arrange(&connection, false)?;
+        assert_eq!(canvas(&connection)?.cards[3].group, None);
+        assert!(!links_to_read(&connection, true)?.contains(&link.to_string()));
+        assert_eq!(links_to_read(&connection, false)?.len(), 2);
+
+        let page = Page { title: "Alfama guide".into(), summary: "Lisbon on foot".into() };
+        save_page(&connection, link, &Outcome::Read(page))?;
+        save_page(&connection, "https://b.com", &Outcome::Unreachable)?;
+        assert!(links_to_read(&connection, false)?.is_empty());
+        arrange(&connection, false)?;
+        let after = canvas(&connection)?;
+        assert_eq!(after.cards[3].text, "Alfama guide · a.com");
+        assert_eq!(after.cards[3].group, after.cards[0].group);
+        assert!(after.cards[3].group.is_some());
+        // The note itself stays as it was written.
+        assert_eq!(read(&connection, 4)?.unwrap().content, link);
+
+        // An unreachable page is tried again later.
+        connection.execute("UPDATE links SET again_at = '2000' WHERE title = ''", [])?;
+        assert_eq!(links_to_read(&connection, false)?, ["https://b.com"]);
+        for _ in 0..10 {
+            save_page(&connection, "https://b.com", &Outcome::Unreachable)?;
+        }
+        connection.execute("UPDATE links SET again_at = '2000' WHERE again_at <> ''", [])?;
+        assert!(links_to_read(&connection, false)?.is_empty(), "gives up in the end");
+
+        save(&connection, Some(4), "No link")?;
+        forget_unused_links(&connection)?;
+        assert!(pages(&connection)?.is_empty());
         Ok(())
     }
 

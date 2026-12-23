@@ -4,7 +4,7 @@
 //! and may ask for matching notes.
 
 use crate::meaning::{Meaning, Model};
-use crate::{arrange, model_files, notes, AppState};
+use crate::{arrange, links, model_files, notes, AppState};
 use rusqlite::Connection;
 use std::error::Error;
 use std::path::PathBuf;
@@ -31,6 +31,8 @@ pub struct Worker {
     model: Mutex<Option<Model>>,
     /// Someone is writing, so arranging can wait until they are done.
     writing: AtomicBool,
+    /// Pages behind links are being read.
+    reading_links: AtomicBool,
     wake: Sender<()>,
 }
 
@@ -43,6 +45,7 @@ impl Worker {
             connection: Mutex::new(connection),
             model: Mutex::new(None),
             writing: AtomicBool::new(false),
+            reading_links: AtomicBool::new(false),
             wake,
         };
         (worker, wakes)
@@ -76,6 +79,7 @@ impl Worker {
 
     /// Works out the meaning of every note that needs it.
     fn read_notes(&self, files: &Files) -> Fallible<()> {
+        let pages = self.with(notes::pages)?;
         while let Some((note, modified_at)) =
             self.with(|connection| notes::without_meaning(connection, 1))?.pop()
         {
@@ -85,7 +89,7 @@ impl Worker {
                 *self.model.lock().map_err(|error| error.to_string())? = Some(model);
             }
             let meaning = match self.model.lock().map_err(|error| error.to_string())?.as_mut() {
-                Some(model) => model.meaning(&note.content)?,
+                Some(model) => model.meaning(&links::with_pages(&note.content, &pages))?,
                 None => continue,
             };
             self.with(|connection| {
@@ -160,10 +164,42 @@ fn fetch_model(app: &AppHandle, folder: &std::path::Path) {
     let _ = app.state::<AppState>().worker.wake.send(());
 }
 
+/// Reads new links on a thread of its own, because a slow site can take many seconds. Each page
+/// wakes the worker, which then places the notes that link to it.
+fn read_links(app: &AppHandle) -> Fallible<()> {
+    let worker = &app.state::<AppState>().worker;
+    let writing = worker.writing.load(Ordering::Relaxed);
+    let found = worker.with(|connection| notes::links_to_read(connection, writing))?;
+    if found.is_empty() || worker.reading_links.swap(true, Ordering::Relaxed) {
+        return Ok(());
+    }
+    let app = app.clone();
+    thread::spawn(move || {
+        let worker = &app.state::<AppState>().worker;
+        let reader = links::Reader::new();
+        for link in found {
+            let outcome = reader.read(&link);
+            if let Err(error) =
+                worker.with(|connection| notes::save_page(connection, &link, &outcome))
+            {
+                eprintln!("Could not keep a page: {error}");
+                worker.reading_links.store(false, Ordering::Relaxed);
+                return;
+            }
+            let _ = worker.wake.send(());
+        }
+        worker.reading_links.store(false, Ordering::Relaxed);
+        // Links that were added meanwhile.
+        let _ = worker.wake.send(());
+    });
+    Ok(())
+}
+
 fn work(app: &AppHandle, wakes: &Receiver<()>, files: &Files) {
     let worker = &app.state::<AppState>().worker;
     // Without a working model, notes stay grouped by their words.
     let mut works = true;
+    let mut first = true;
     loop {
         let woken = if worker.loaded() {
             wakes.recv_timeout(IDLE)
@@ -180,6 +216,12 @@ fn work(app: &AppHandle, wakes: &Receiver<()>, files: &Files) {
                 continue;
             }
             Err(RecvTimeoutError::Disconnected) => return,
+        }
+        if std::mem::take(&mut first) {
+            let _ = worker.with(notes::forget_unused_links);
+        }
+        if let Err(error) = read_links(app) {
+            eprintln!("Could not look for links: {error}");
         }
         let mut all_read = false;
         if works && model_files::ready(&files.model) {
