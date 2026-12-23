@@ -109,6 +109,13 @@ def main():
     executable = sys.argv[1]
     Path(sys.argv[2]).mkdir(parents=True, exist_ok=True)
 
+    # The first start on a computer sets up the browser component, which can take many seconds.
+    app = subprocess.Popen([executable])
+    wait("very first start to page in front", in_front, seconds=90)
+    app.kill()
+    app.wait()
+    time.sleep(2)
+
     app = subprocess.Popen([executable, "--hidden"])
     time.sleep(8)
     if visible():

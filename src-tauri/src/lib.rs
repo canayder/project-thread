@@ -22,6 +22,8 @@ struct AppState {
     arranging: Mutex<()>,
     /// The page is loaded and can save its own text before the window hides or the app quits.
     page_ready: AtomicBool,
+    /// The page was asked for before it had loaded.
+    wanted: AtomicBool,
 }
 
 impl AppState {
@@ -133,12 +135,12 @@ fn set_shortcut(shortcut: String, app: AppHandle) -> Result<(), String> {
 /// already using, if there is one, so the page can ask for a different one.
 #[tauri::command]
 fn page_ready(app: AppHandle) -> Option<String> {
-    app.state::<AppState>()
-        .page_ready
-        .store(true, Ordering::Relaxed);
+    let state = app.state::<AppState>();
+    state.page_ready.store(true, Ordering::Relaxed);
+    let wanted = state.wanted.swap(false, Ordering::Relaxed);
     let shortcut = current_shortcut(&app);
     let taken = !app.global_shortcut().is_registered(shortcut.as_str());
-    if taken || !std::env::args().any(|argument| argument == HIDDEN) {
+    if taken || wanted || !std::env::args().any(|argument| argument == HIDDEN) {
         show(&app);
     }
     taken.then_some(shortcut)
@@ -163,15 +165,18 @@ fn quit(app: AppHandle) {
     app.exit(0);
 }
 
+/// Shows the page, or remembers to once it has loaded. Shown any earlier, it would look ready but
+/// lose whatever is typed, which can happen just after signing in, while the computer is busy.
 fn show(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    if !state.page_ready.load(Ordering::Relaxed) {
+        state.wanted.store(true, Ordering::Relaxed);
+        return;
+    }
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
-        if std::env::var("PROBE").is_ok_and(|variant| variant == "focus") {
-            let webview: &tauri::Webview = window.as_ref();
-            let _ = webview.set_focus();
-        }
     }
 }
 
@@ -304,6 +309,7 @@ pub fn run() {
                 connection: Mutex::new(connection),
                 arranging: Mutex::new(()),
                 page_ready: AtomicBool::new(false),
+                wanted: AtomicBool::new(false),
             });
 
             let handle = app.handle();
