@@ -196,7 +196,7 @@ def main():
     time.sleep(1)
     screenshot("canvas by meaning")
     press(CTRL, N)
-    write("https://en.wikipedia.org/wiki/Tulip")
+    write("https://www.rhs.org.uk/plants/tulip")
     time.sleep(1)
     press(CTRL, MINUS)
     wait("the page behind a link is read", lambda: number(READ_PAGES) == 1, seconds=40)

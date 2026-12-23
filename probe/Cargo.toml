@@ -1,7 +1,0 @@
-[package]
-name = "probe"
-version = "0.1.0"
-edition = "2021"
-[workspace]
-[dependencies]
-ureq = { version = "3", features = ["platform-verifier"] }

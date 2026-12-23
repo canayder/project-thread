@@ -358,13 +358,20 @@ pub fn save_page(connection: &Connection, link: &str, outcome: &Outcome) -> rusq
     let change = connection.unchecked_transaction()?;
     let nothing = Page::default();
     let page = if let Outcome::Read(page) = outcome { page } else { &nothing };
+    // A busy site is tried again after 2 minutes, then 4, 8 and so on.
+    let tries: u32 = change
+        .query_row("SELECT tries FROM links WHERE link = ?1", [link], |row| row.get(0))
+        .optional()?
+        .unwrap_or(0);
+    let again = (*outcome == Outcome::Unreachable && tries < 10)
+        .then(|| format!("+{} minutes", 2 << tries));
     change.execute(
         "INSERT INTO links (link, title, summary, tries, again_at) VALUES (?1, ?2, ?3, 1,
-             CASE WHEN ?4 THEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+1 hour') END)
+             CASE WHEN ?4 IS NOT NULL THEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?4) END)
          ON CONFLICT (link) DO UPDATE
          SET title = excluded.title, summary = excluded.summary, tries = tries + 1,
-             again_at = CASE WHEN tries < 9 THEN excluded.again_at END",
-        params![link, page.title, page.summary, *outcome == Outcome::Unreachable],
+             again_at = excluded.again_at",
+        params![link, page.title, page.summary, again],
     )?;
     if matches!(outcome, Outcome::Read(_)) {
         let notes = change
@@ -806,6 +813,11 @@ mod tests {
         // An unreachable page is tried again later.
         connection.execute("UPDATE links SET again_at = '2000' WHERE title = ''", [])?;
         assert_eq!(links_to_read(&connection, false)?, ["https://b.com"]);
+        for _ in 0..10 {
+            save_page(&connection, "https://b.com", &Outcome::Unreachable)?;
+        }
+        connection.execute("UPDATE links SET again_at = '2000' WHERE again_at <> ''", [])?;
+        assert!(links_to_read(&connection, false)?.is_empty(), "gives up in the end");
 
         save(&connection, Some(4), "No link")?;
         forget_unused_links(&connection)?;
