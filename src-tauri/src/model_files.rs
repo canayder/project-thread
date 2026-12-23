@@ -7,6 +7,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::time::Duration;
+use ureq::tls::{RootCerts, TlsConfig};
 
 /// Names the exact files below. Notes read by any other model are read again.
 pub const VERSION: &str = "embeddinggemma-300m-q4-1";
@@ -45,6 +46,11 @@ const FILES: [Wanted; 3] = [
     },
 ];
 
+/// Trusts what the computer trusts. Virus scanners that check web traffic need that.
+pub fn trust() -> TlsConfig {
+    TlsConfig::builder().root_certs(RootCerts::PlatformVerifier).build()
+}
+
 pub fn ready(folder: &Path) -> bool {
     FILES.iter().all(|file| folder.join(file.name).is_file())
 }
@@ -53,6 +59,7 @@ pub fn ready(folder: &Path) -> bool {
 pub fn fetch(folder: &Path) -> Result<(), Box<dyn Error + Send + Sync>> {
     fs::create_dir_all(folder)?;
     let agent: ureq::Agent = ureq::Agent::config_builder()
+        .tls_config(trust())
         .timeout_connect(Some(Duration::from_secs(20)))
         .timeout_recv_response(Some(Duration::from_secs(30)))
         .build()

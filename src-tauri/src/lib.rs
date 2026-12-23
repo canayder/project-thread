@@ -1,4 +1,5 @@
 mod arrange;
+mod links;
 mod meaning;
 mod model_files;
 mod notes;
@@ -84,6 +85,7 @@ fn matching_notes(
     exclude: Option<i64>,
     state: State<'_, AppState>,
 ) -> Result<Vec<Note>, String> {
+    let text = state.notes(|connection| Ok(links::with_pages(&text, &notes::pages(connection)?)))?;
     let meaning = state.worker.meaning(&text);
     state.notes(|connection| notes::matching(connection, &text, meaning.as_ref(), exclude, 3))
 }

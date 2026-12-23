@@ -21,6 +21,7 @@ user32.GetForegroundWindow.restype = ctypes.c_void_p
 user32.IsWindowVisible.argtypes = [ctypes.c_void_p]
 
 CTRL, SHIFT, ESCAPE, SPACE, MINUS, N = 0x11, 0x10, 0x1B, 0x20, 0xBD, 0x4E
+READ_PAGES = "SELECT count(*) FROM links WHERE title LIKE '%Tulip%'"
 DATABASE = Path(os.environ["APPDATA"], "com.projectthread.desktop", "project-thread.sqlite")
 
 
@@ -188,6 +189,14 @@ def main():
     wait("a note that shares no words joins the group", lambda: placed() == 4)
     time.sleep(1)
     screenshot("canvas by meaning")
+    press(CTRL, N)
+    write("https://en.wikipedia.org/wiki/Tulip")
+    time.sleep(1)
+    press(CTRL, MINUS)
+    wait("the page behind a link is read", lambda: number(READ_PAGES) == 1, seconds=40)
+    wait("the link joins the group", lambda: placed() == 5)
+    time.sleep(1)
+    screenshot("canvas with a link")
     press(ESCAPE)
     time.sleep(0.5)
     press(ESCAPE)

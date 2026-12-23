@@ -39,6 +39,14 @@ On the canvas, scroll to zoom and drag to move around. Click a group to go close
 
 A small language model, [EmbeddingGemma](https://huggingface.co/onnx-community/embeddinggemma-300m-ONNX), runs on your computer, so notes never leave it. The app downloads the model by itself the first time it runs, which is about 200 MB. Until that is done, notes are grouped by the words they share. Gemma is provided under and subject to the [Gemma Terms of Use](https://ai.google.dev/gemma/terms).
 
+### Links
+
+When a note has a link in it, the app reads the page behind the link and treats the note as being about that page. The canvas and the matching notes show the page's title and site in place of the link. The note itself doesn't change.
+
+The app opens each page once, in the background, after you leave the note or go to the canvas. The site sees an ordinary visit from your computer, without your sign-ins and without anything from your notes. Pages that need signing in can't be read, so those links are grouped by the words in their address. Addresses inside your own network are never opened.
+
+### Changing how notes are compared
+
 The files in `src-tauri/meaning` are part of how notes are compared. After changing one of the text files there, set `PROJECT_THREAD_MODEL` to the model's folder and `ORT_DYLIB_PATH` to ONNX Runtime, and run `cargo test make_built_in -- --ignored` in `src-tauri`.
 
 ## Deleting notes
