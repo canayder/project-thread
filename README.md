@@ -25,8 +25,11 @@ The app starts with Windows and waits in the tray. `Ctrl+Shift+Space` opens a bl
 | --- | --- |
 | `Esc` | Put the page away |
 | `Ctrl+1`, `Ctrl+2`, `Ctrl+3` | Open one of the matching notes shown under the page |
+| `Ctrl+scroll`, a pinch, or `Ctrl+-` | Zoom out from the page to all notes |
 | `Alt+Left`, `Alt+Right` | Step to an older or newer note |
 | `Ctrl+N` | Start a new page |
 | `Ctrl+D` | Delete the note, and `Ctrl+Z` brings it back |
+
+On the canvas, scroll to zoom and drag to move around. Click a group to go closer, or a note to open it. `0` shows everything, and `Esc` goes back to the page. Notes are grouped by the words they share. A note in a group keeps its place unless you rewrite it to be about something else.
 
 Clearing a page also deletes its note. Deleted notes are erased for good the next time the app starts.

@@ -1,6 +1,7 @@
+mod arrange;
 mod notes;
 
-use notes::Note;
+use notes::{Canvas, Note};
 use rusqlite::Connection;
 use std::fs;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,8 +18,12 @@ const HIDDEN: &str = "--hidden";
 
 struct AppState {
     connection: Mutex<Connection>,
+    /// Held while arranging, so that two runs never place the same note.
+    arranging: Mutex<()>,
     /// The page is loaded and can save its own text before the window hides or the app quits.
     page_ready: AtomicBool,
+    /// The page was asked for before it had loaded.
+    wanted: AtomicBool,
 }
 
 impl AppState {
@@ -28,6 +33,17 @@ impl AppState {
     ) -> Result<T, String> {
         let connection = self.connection.lock().map_err(|error| error.to_string())?;
         action(&connection).map_err(|error| error.to_string())
+    }
+
+    /// Gives new and changed notes a place. The slow part runs without holding the notes, so
+    /// typing and saving carry on meanwhile.
+    fn arrange(&self) -> Result<(), String> {
+        let _guard = self.arranging.lock().map_err(|error| error.to_string())?;
+        if let Some((items, seen)) = self.notes(notes::to_arrange)? {
+            let arrangement = arrange::arrange(&items);
+            self.notes(|connection| notes::save_arrangement(connection, &arrangement, &seen))?;
+        }
+        Ok(())
     }
 }
 
@@ -77,6 +93,12 @@ fn matching_notes(
     state.notes(|connection| notes::matching(connection, &text, exclude, 3))
 }
 
+#[tauri::command(async)]
+fn canvas(state: State<'_, AppState>) -> Result<Canvas, String> {
+    state.arrange()?;
+    state.notes(notes::canvas)
+}
+
 fn current_shortcut(app: &AppHandle) -> String {
     app.state::<AppState>()
         .notes(|connection| notes::setting(connection, "shortcut"))
@@ -113,12 +135,12 @@ fn set_shortcut(shortcut: String, app: AppHandle) -> Result<(), String> {
 /// already using, if there is one, so the page can ask for a different one.
 #[tauri::command]
 fn page_ready(app: AppHandle) -> Option<String> {
-    app.state::<AppState>()
-        .page_ready
-        .store(true, Ordering::Relaxed);
+    let state = app.state::<AppState>();
+    state.page_ready.store(true, Ordering::Relaxed);
+    let wanted = state.wanted.swap(false, Ordering::Relaxed);
     let shortcut = current_shortcut(&app);
     let taken = !app.global_shortcut().is_registered(shortcut.as_str());
-    if taken || !std::env::args().any(|argument| argument == HIDDEN) {
+    if taken || wanted || !std::env::args().any(|argument| argument == HIDDEN) {
         show(&app);
     }
     taken.then_some(shortcut)
@@ -131,7 +153,11 @@ fn show_window(app: AppHandle) {
 
 #[tauri::command]
 fn hide_window(window: WebviewWindow) -> Result<(), String> {
-    window.hide().map_err(|error| error.to_string())
+    window.hide().map_err(|error| error.to_string())?;
+    // Tidy up out of sight, so the canvas is ready when it is next opened.
+    let app = window.app_handle().clone();
+    std::thread::spawn(move || app.state::<AppState>().arrange());
+    Ok(())
 }
 
 #[tauri::command]
@@ -139,7 +165,14 @@ fn quit(app: AppHandle) {
     app.exit(0);
 }
 
+/// Shows the page, or remembers to once it has loaded. Shown any earlier, it would look ready but
+/// lose whatever is typed, which can happen just after signing in, while the computer is busy.
 fn show(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    if !state.page_ready.load(Ordering::Relaxed) {
+        state.wanted.store(true, Ordering::Relaxed);
+        return;
+    }
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.unminimize();
@@ -274,7 +307,9 @@ pub fn run() {
             notes::purge_deleted(&connection)?;
             app.manage(AppState {
                 connection: Mutex::new(connection),
+                arranging: Mutex::new(()),
                 page_ready: AtomicBool::new(false),
+                wanted: AtomicBool::new(false),
             });
 
             let handle = app.handle();
@@ -300,6 +335,7 @@ pub fn run() {
             older_note,
             newer_note,
             matching_notes,
+            canvas,
             set_shortcut,
             page_ready,
             show_window,

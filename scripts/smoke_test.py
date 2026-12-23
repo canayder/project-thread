@@ -19,7 +19,7 @@ user32.FindWindowW.restype = ctypes.c_void_p
 user32.GetForegroundWindow.restype = ctypes.c_void_p
 user32.IsWindowVisible.argtypes = [ctypes.c_void_p]
 
-CTRL, SHIFT, ESCAPE, SPACE = 0x11, 0x10, 0x1B, 0x20
+CTRL, SHIFT, ESCAPE, SPACE, MINUS = 0x11, 0x10, 0x1B, 0x20, 0xBD
 DATABASE = Path(os.environ["APPDATA"], "com.projectthread.desktop", "project-thread.sqlite")
 
 
@@ -34,6 +34,32 @@ def write(text):
     for character in text:
         press(SPACE if character == " " else ord(character.upper()))
         time.sleep(0.01)
+
+
+def describe(window):
+    title, kind = ctypes.create_unicode_buffer(200), ctypes.create_unicode_buffer(200)
+    process = ctypes.c_ulong()
+    user32.GetWindowTextW(ctypes.c_void_p(window), title, 200)
+    user32.GetClassNameW(ctypes.c_void_p(window), kind, 200)
+    user32.GetWindowThreadProcessId(ctypes.c_void_p(window), ctypes.byref(process))
+    name = psutil.Process(process.value).name() if psutil.pid_exists(process.value) else "gone"
+    shown = "shown" if user32.IsWindowVisible(window) else "hidden"
+    return f"{window} {title.value!r} class={kind.value!r} process={name}:{process.value} {shown}"
+
+
+def explain():
+    """Prints the windows involved, because a failure can't be reproduced off Windows."""
+    front = user32.GetForegroundWindow()
+    print("in front:", describe(front) if front else "nothing", flush=True)
+    windows = []
+    callback = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+    user32.EnumWindows(callback(lambda window, _: windows.append(window) or True), None)
+    for window in windows:
+        line = describe(window)
+        if "project-thread" in line or line.endswith("shown"):
+            print("window:", line, flush=True)
+    held = [key for key in range(1, 255) if user32.GetAsyncKeyState(key) & 0x8000]
+    print("keys held:", held, flush=True)
 
 
 def visible():
@@ -51,6 +77,7 @@ def wait(what, condition, seconds=20):
     while not condition():
         if time.perf_counter() - start > seconds:
             screenshot("failure")
+            explain()
             sys.exit(f"FAILED: {what} did not happen within {seconds} s")
         time.sleep(0.002)
     elapsed = (time.perf_counter() - start) * 1000
@@ -65,6 +92,15 @@ def notes():
         connection.close()
 
 
+def placed():
+    connection = sqlite3.connect(DATABASE)
+    try:
+        query = "SELECT count(*) FROM places WHERE group_id IS NOT NULL"
+        return connection.execute(query).fetchone()[0]
+    finally:
+        connection.close()
+
+
 def screenshot(name):
     ImageGrab.grab().save(Path(sys.argv[2], f"{name}.png"))
 
@@ -72,6 +108,13 @@ def screenshot(name):
 def main():
     executable = sys.argv[1]
     Path(sys.argv[2]).mkdir(parents=True, exist_ok=True)
+
+    # The first start on a computer sets up the browser component, which can take many seconds.
+    app = subprocess.Popen([executable])
+    wait("very first start to page in front", in_front, seconds=90)
+    app.kill()
+    app.wait()
+    time.sleep(2)
 
     app = subprocess.Popen([executable, "--hidden"])
     time.sleep(8)
@@ -107,6 +150,18 @@ def main():
     wait("full start to page in front", in_front)
     time.sleep(1)
     screenshot("blank")
+    write("garden hedge or fence")
+    time.sleep(1)
+    press(CTRL, MINUS)
+    wait("zooming out groups the notes", lambda: placed() == 3)
+    time.sleep(1)
+    screenshot("canvas")
+    press(ESCAPE)
+    time.sleep(0.5)
+    if not visible():
+        sys.exit("FAILED: Esc on the canvas hid the window instead of going back to the page")
+    write(" again")
+    wait("typing works again after the canvas", lambda: notes()[-1] == "garden hedge or fence again")
     subprocess.run([executable], timeout=20, check=False)
     if app.poll() is not None:
         sys.exit("FAILED: a second launch closed the first one")

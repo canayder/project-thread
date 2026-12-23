@@ -1,6 +1,7 @@
+use crate::arrange::{Arrangement, Item, Place};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
 
@@ -8,7 +9,7 @@ const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
 const MATCH_WORDS: usize = 12;
 
 /// Words too common to say anything about what a note is about.
-const COMMON_WORDS: &[&str] = &[
+pub const COMMON_WORDS: &[&str] = &[
     "about", "all", "also", "and", "any", "are", "been", "but", "can", "could", "did", "does",
     "for", "from", "get", "got", "had", "has", "have", "her", "him", "his", "how", "into", "its",
     "just", "like", "may", "more", "need", "not", "now", "off", "one", "our", "out", "over", "she",
@@ -71,6 +72,22 @@ pub fn initialize(connection: &Connection) -> rusqlite::Result<()> {
              ALTER TABLE notes ADD COLUMN deleted_at TEXT;
              CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
              PRAGMA user_version = 2;
+             COMMIT;",
+        )?;
+    }
+    if version < 3 {
+        connection.execute_batch(
+            "BEGIN;
+             CREATE TABLE groups (id INTEGER PRIMARY KEY, title TEXT NOT NULL);
+             -- seen_at is the note's modified_at when it was placed.
+             CREATE TABLE places (
+                 note_id INTEGER PRIMARY KEY REFERENCES notes (id) ON DELETE CASCADE,
+                 group_id INTEGER,
+                 x REAL NOT NULL,
+                 y REAL NOT NULL,
+                 seen_at TEXT NOT NULL
+             );
+             PRAGMA user_version = 3;
              COMMIT;",
         )?;
     }
@@ -203,6 +220,118 @@ pub fn matching(
         .collect()
 }
 
+/// Every note with its place, for arranging, or None when nothing changed since the last time.
+/// The second part is each note's modified_at, to hand back to `save_arrangement`.
+pub fn to_arrange(
+    connection: &Connection,
+) -> rusqlite::Result<Option<(Vec<Item>, HashMap<i64, String>)>> {
+    let waiting: bool = connection.query_row(
+        "SELECT EXISTS (
+             SELECT 1 FROM notes n LEFT JOIN places p ON p.note_id = n.id
+             WHERE n.deleted_at IS NULL AND (p.seen_at IS NULL OR p.seen_at <> n.modified_at)
+         )",
+        [],
+        |row| row.get(0),
+    )?;
+    if !waiting {
+        return Ok(None);
+    }
+    let mut seen = HashMap::new();
+    let items = connection
+        .prepare(
+            "SELECT n.id, n.content, n.modified_at, p.seen_at, p.group_id, p.x, p.y
+             FROM notes n LEFT JOIN places p ON p.note_id = n.id
+             WHERE n.deleted_at IS NULL ORDER BY n.id",
+        )?
+        .query_map([], |row| {
+            let id = row.get(0)?;
+            let modified_at: String = row.get(2)?;
+            let seen_at: Option<String> = row.get(3)?;
+            let changed = seen_at.as_ref().is_some_and(|seen_at| *seen_at != modified_at);
+            let place = match seen_at {
+                Some(_) => Some(Place {
+                    group: row.get(4)?,
+                    x: row.get(5)?,
+                    y: row.get(6)?,
+                }),
+                None => None,
+            };
+            seen.insert(id, modified_at);
+            Ok(Item { id, content: row.get(1)?, place, changed })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(Some((items, seen)))
+}
+
+pub fn save_arrangement(
+    connection: &Connection,
+    arrangement: &Arrangement,
+    seen: &HashMap<i64, String>,
+) -> rusqlite::Result<()> {
+    let change = connection.unchecked_transaction()?;
+    {
+        let mut place = change.prepare(
+            "INSERT INTO places (note_id, group_id, x, y, seen_at) VALUES (?1, ?2, ?3, ?4, '')
+             ON CONFLICT (note_id) DO UPDATE
+             SET group_id = excluded.group_id, x = excluded.x, y = excluded.y",
+        )?;
+        for (id, spot) in &arrangement.placed {
+            place.execute(params![id, spot.group, spot.x, spot.y])?;
+        }
+        let mut mark = change
+            .prepare("UPDATE places SET seen_at = ?2 WHERE note_id = ?1 AND seen_at <> ?2")?;
+        for (id, modified_at) in seen {
+            mark.execute(params![id, modified_at])?;
+        }
+        change.execute("DELETE FROM groups", [])?;
+        let mut group = change.prepare("INSERT INTO groups (id, title) VALUES (?1, ?2)")?;
+        for (id, title) in &arrangement.titles {
+            group.execute(params![id, title])?;
+        }
+    }
+    change.commit()
+}
+
+#[derive(Debug, Serialize)]
+pub struct Card {
+    id: i64,
+    /// The start of the note, as much as fits on its card.
+    text: String,
+    group: Option<i64>,
+    x: f64,
+    y: f64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Canvas {
+    pub cards: Vec<Card>,
+    pub titles: HashMap<i64, String>,
+}
+
+pub fn canvas(connection: &Connection) -> rusqlite::Result<Canvas> {
+    let cards = connection
+        .prepare(
+            "SELECT n.id, substr(trim(n.content, char(9, 10, 13, 32)), 1, 240), p.group_id, p.x, p.y
+             FROM notes n JOIN places p ON p.note_id = n.id
+             WHERE n.deleted_at IS NULL ORDER BY n.id",
+        )?
+        .query_map([], |row| {
+            Ok(Card {
+                id: row.get(0)?,
+                text: row.get(1)?,
+                group: row.get(2)?,
+                x: row.get(3)?,
+                y: row.get(4)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let titles = connection
+        .prepare("SELECT id, title FROM groups")?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(Canvas { cards, titles })
+}
+
 pub fn setting(connection: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
     connection
         .query_row("SELECT value FROM settings WHERE key = ?1", [key], |row| {
@@ -316,6 +445,34 @@ mod tests {
     fn matches_rank_by_shared_words() -> TestResult {
         let connection = notebook(&["Garden party", "Dentist", "Garden fence quote"])?;
         assert_eq!(matches(&connection, "fence for the garden")?, [3, 1]);
+        Ok(())
+    }
+
+    #[test]
+    fn arranging_places_every_note_once() -> TestResult {
+        let connection = notebook(&["Garden fence", "Garden plants", "Garden hedge", "Dentist"])?;
+        let (items, seen) = to_arrange(&connection)?.unwrap();
+        save_arrangement(&connection, &crate::arrange::arrange(&items), &seen)?;
+        assert!(to_arrange(&connection)?.is_none());
+
+        let before = canvas(&connection)?;
+        assert_eq!(before.cards.len(), 4);
+        assert_eq!(before.titles.len(), 1);
+
+        save(&connection, None, "Garden bench")?;
+        delete(&connection, 4)?;
+        let (items, seen) = to_arrange(&connection)?.unwrap();
+        save_arrangement(&connection, &crate::arrange::arrange(&items), &seen)?;
+        let after = canvas(&connection)?;
+        assert_eq!(after.cards.len(), 4);
+        for (old, new) in before.cards.iter().zip(&after.cards).take(3) {
+            assert_eq!((old.x, old.y, old.group), (new.x, new.y, new.group));
+        }
+
+        purge_deleted(&connection)?;
+        let places: i64 =
+            connection.query_row("SELECT count(*) FROM places", [], |row| row.get(0))?;
+        assert_eq!(places, 4);
         Ok(())
     }
 
