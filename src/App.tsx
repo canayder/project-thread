@@ -1,270 +1,281 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { shortcutFrom } from "./shortcut";
 
-type Note = {
-  id: number;
-  content: string;
-  created_at: string;
-  modified_at: string;
-};
+type Note = { id: number; content: string };
 
-function formatDate(value: string) {
-  return new Intl.DateTimeFormat(undefined, {
-    dateStyle: "medium",
-    timeStyle: "short",
-  }).format(new Date(value));
-}
+/** The note being written. It has no id until its first save. */
+type Page = { id: number | null; text: string; saved: string };
 
-function preview(content: string) {
-  return content.replace(/\s+/g, " ").trim();
-}
+const SAVE_DELAY = 300;
+const MATCH_DELAY = 80;
+
+const blankPage = (): Page => ({ id: null, text: "", saved: "" });
+const pageOf = (note: Note): Page => ({ id: note.id, text: note.content, saved: note.content });
+const firstLine = (content: string) => content.trim().split("\n", 1)[0];
 
 export default function App() {
-  const [notes, setNotes] = useState<Note[]>([]);
-  const [draft, setDraft] = useState("");
-  const [editingId, setEditingId] = useState<number | null>(null);
-  const [search, setSearch] = useState("");
-  const [relatedNotes, setRelatedNotes] = useState<Note[]>([]);
+  const editor = useRef<HTMLTextAreaElement>(null);
+  const page = useRef<Page>(blankPage());
+  const queue = useRef<Promise<unknown>>(Promise.resolve());
+  const [text, setText] = useState("");
+  const [matches, setMatches] = useState<Note[]>([]);
+  const [deletedId, setDeletedId] = useState<number | null>(null);
+  const [asking, setAsking] = useState<string | null>(null);
   const [error, setError] = useState("");
-  const editorRef = useRef<HTMLTextAreaElement>(null);
-  const searchRef = useRef<HTMLInputElement>(null);
-  const suggestedNotes = relatedNotes.filter((note) => note.id !== editingId);
 
-  const refreshNotes = useCallback(async (query: string) => {
-    const nextNotes = await invoke<Note[]>("list_notes", { query });
-    setNotes(nextNotes);
+  /** Runs one change at a time, so a page's first save finishes before anything else needs its id. */
+  const inOrder = useCallback(<T,>(action: () => Promise<T>): Promise<T> => {
+    const result = queue.current.then(action);
+    queue.current = result.catch(() => undefined);
+    return result;
   }, []);
 
-  useEffect(() => {
-    const value = draft.trim();
-    if (!value) {
-      setRelatedNotes([]);
-      return;
-    }
+  const save = useCallback(
+    (target: Page) =>
+      inOrder(async () => {
+        const content = target.text;
+        if (content === target.saved) return;
+        target.id = await invoke<number | null>("save_note", { id: target.id, content });
+        target.saved = content;
+        setError("");
+      }),
+    [inOrder],
+  );
 
-    let active = true;
-    const timeout = window.setTimeout(() => {
-      void invoke<Note[]>("related_notes", { content: value })
-        .then((matches) => {
-          if (active) setRelatedNotes(matches);
-        })
-        .catch((reason: unknown) => {
-          if (active) setError(String(reason));
-        });
-    }, 180);
-
-    return () => {
-      active = false;
-      window.clearTimeout(timeout);
-    };
-  }, [draft]);
-
-  useEffect(() => {
-    const timeout = window.setTimeout(() => {
-      void refreshNotes(search).catch((reason: unknown) => {
-        setError(String(reason));
-      });
-    }, search.trim() ? 120 : 0);
-
-    return () => window.clearTimeout(timeout);
-  }, [refreshNotes, search]);
-
-  useEffect(() => {
-    function focusSearch(event: KeyboardEvent) {
-      const target = event.target;
-      const isEditingText =
-        target instanceof HTMLInputElement ||
-        target instanceof HTMLTextAreaElement ||
-        (target instanceof HTMLElement && target.isContentEditable);
-
-      if (event.key === "/" && !event.ctrlKey && !event.metaKey && !event.altKey && !isEditingText) {
-        event.preventDefault();
-        searchRef.current?.focus();
-      }
-    }
-
-    window.addEventListener("keydown", focusSearch);
-    return () => window.removeEventListener("keydown", focusSearch);
-  }, []);
-
-  async function saveNote() {
-    const content = draft.trim();
-    if (!content) return;
-
+  /** Shows what went wrong and leaves the text on the page. */
+  const attempt = useCallback(async (action: () => Promise<unknown>) => {
     try {
-      if (editingId === null) {
-        await invoke<Note>("create_note", { content });
-      } else {
-        await invoke<Note>("update_note", { id: editingId, content });
+      await action();
+    } catch (reason) {
+      setError(`That didn't work, and your text is still here. ${String(reason)}`);
+      void invoke("show_window");
+    }
+  }, []);
+
+  const open = useCallback((next: Page) => {
+    // Catches anything typed while the last save was finishing.
+    void attempt(() => save(page.current));
+    page.current = next;
+    setText(next.text);
+    setMatches([]);
+    setDeletedId(null);
+    setError("");
+    requestAnimationFrame(() => {
+      const element = editor.current;
+      if (!element) return;
+      element.focus();
+      element.setSelectionRange(next.text.length, next.text.length);
+      element.scrollTop = element.scrollHeight;
+    });
+  }, [attempt, save]);
+
+  const putAway = useCallback(
+    () =>
+      attempt(async () => {
+        await save(page.current);
+        // Blank the page before hiding, so the next shortcut never flashes the old note.
+        open(blankPage());
+        setAsking(null);
+        await invoke("hide_window");
+      }),
+    [attempt, open, save],
+  );
+
+  const newNote = useCallback(
+    () =>
+      attempt(async () => {
+        await save(page.current);
+        open(blankPage());
+      }),
+    [attempt, open, save],
+  );
+
+  const switchTo = useCallback(
+    (find: () => Promise<Note | null>, otherwise?: () => void) =>
+      attempt(async () => {
+        await save(page.current);
+        const note = await find();
+        if (note) open(pageOf(note));
+        else otherwise?.();
+      }),
+    [attempt, open, save],
+  );
+
+  const deleteNote = useCallback(
+    () =>
+      attempt(async () => {
+        await save(page.current);
+        const target = page.current;
+        const { id } = target;
+        if (id === null || !target.text.trim()) return;
+        await invoke("delete_note", { id });
+        // Nothing left to save, or leaving the page would bring the note back.
+        target.saved = target.text;
+        open(blankPage());
+        setDeletedId(id);
+      }),
+    [attempt, open, save],
+  );
+
+  const undoDelete = useCallback(
+    (id: number) => switchTo(() => invoke("restore_note", { id })),
+    [switchTo],
+  );
+
+  useEffect(() => {
+    const current = page.current;
+    const saving = window.setTimeout(() => void attempt(() => save(current)), SAVE_DELAY);
+    let stale = false;
+    const matching = window.setTimeout(() => {
+      invoke<Note[]>("matching_notes", { text, exclude: current.id })
+        .then((notes) => {
+          // The page may have got its id while the search ran.
+          if (!stale) setMatches(notes.filter((note) => note.id !== current.id));
+        })
+        .catch(() => undefined);
+    }, MATCH_DELAY);
+    return () => {
+      stale = true;
+      window.clearTimeout(saving);
+      window.clearTimeout(matching);
+    };
+  }, [attempt, save, text]);
+
+  useEffect(() => {
+    const listeners = [
+      listen("put-away", () => void putAway()),
+      listen("new-note", () => void newNote()),
+      listen("change-shortcut", () => setAsking("Press a new shortcut")),
+      listen("quit", () =>
+        attempt(async () => {
+          await save(page.current);
+          await invoke("quit");
+        }),
+      ),
+    ];
+    return () => listeners.forEach((listener) => void listener.then((stop) => stop()));
+  }, [attempt, newNote, putAway, save]);
+
+  useEffect(() => {
+    void invoke<string | null>("page_ready").then((taken) => {
+      if (taken) setAsking(`Another app uses ${taken}. Press a new shortcut`);
+    });
+  }, []);
+
+  useEffect(() => {
+    const focusEditor = () => editor.current?.focus();
+    const saveNow = () => void attempt(() => save(page.current));
+    window.addEventListener("focus", focusEditor);
+    window.addEventListener("blur", saveNow);
+    return () => {
+      window.removeEventListener("focus", focusEditor);
+      window.removeEventListener("blur", saveNow);
+    };
+  }, [attempt, save]);
+
+  useEffect(() => {
+    function onKeyDown(event: KeyboardEvent) {
+      const handle = (action: () => unknown) => {
+        event.preventDefault();
+        void action();
+      };
+
+      if (asking !== null) {
+        if (event.key === "Escape") return handle(() => setAsking(null));
+        const shortcut = shortcutFrom(event);
+        return handle(() => {
+          if (!shortcut) return;
+          invoke("set_shortcut", { shortcut })
+            .then(() => setAsking(null))
+            .catch((reason: unknown) => setAsking(`${String(reason)} Press another`));
+        });
       }
 
-      setDraft("");
-      setEditingId(null);
-      setRelatedNotes([]);
-      setError("");
-      await refreshNotes(search);
-      editorRef.current?.focus();
-    } catch (reason) {
-      setError(String(reason));
+      if (event.isComposing) return;
+      if (event.key === "Escape") return handle(putAway);
+
+      if (event.altKey && !event.ctrlKey && !event.shiftKey) {
+        if (event.key === "ArrowLeft") {
+          return handle(() => switchTo(() => invoke("older_note", { id: page.current.id })));
+        }
+        if (event.key === "ArrowRight") {
+          return handle(() =>
+            switchTo(
+              async () =>
+                page.current.id === null ? null : invoke("newer_note", { id: page.current.id }),
+              () => open(blankPage()),
+            ),
+          );
+        }
+      }
+
+      // Alt is excluded because Ctrl+Alt types characters on many keyboard layouts.
+      if (!event.ctrlKey || event.altKey || event.shiftKey) return;
+      const match = matches[Number(event.key) - 1];
+      if (match) return handle(() => switchTo(() => invoke("read_note", { id: match.id })));
+      if (event.key === "n") return handle(newNote);
+      if (event.key === "d") return handle(deleteNote);
+      if (event.key === "z" && deletedId !== null && !text) {
+        return handle(() => undoDelete(deletedId));
+      }
     }
-  }
 
-  function startEditing(note: Note) {
-    setEditingId(note.id);
-    setDraft(note.content);
-    setError("");
-    editorRef.current?.focus();
-  }
-
-  function cancelEditing() {
-    setEditingId(null);
-    setDraft("");
-    setRelatedNotes([]);
-    editorRef.current?.focus();
-  }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [asking, deleteNote, deletedId, matches, newNote, open, putAway, switchTo, text, undoDelete]);
 
   return (
-    <main className="app-shell">
-      <header className="topbar">
-        <div className="brand">
-          <span className="brand-mark" aria-hidden="true">
-            <span />
-            <span />
-            <span />
-          </span>
-          <span>thread</span>
-        </div>
-        <div className="local-status">
-          <span className="status-dot" />
-          Saved on this device
-        </div>
-      </header>
-
-      <div className="workspace">
-        <section className="capture-panel" aria-label="Note editor">
-          <div className="capture-heading">
-            <p className="eyebrow">{editingId === null ? "QUICK CAPTURE" : "EDIT NOTE"}</p>
-            <h1>{editingId === null ? "Get it out of your head." : "Pick up the thread."}</h1>
-            <p className="subheading">
-              A quiet place for the thoughts you want to find again.
-            </p>
-          </div>
-
-          <div className="editor-card">
-            <textarea
-              ref={editorRef}
-              autoFocus
-              value={draft}
-              onChange={(event) => setDraft(event.target.value)}
-              onKeyDown={(event) => {
-                if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
-                  event.preventDefault();
-                  void saveNote();
-                }
-                if (event.key === "Escape" && editingId !== null) cancelEditing();
-              }}
-              placeholder="What's on your mind?"
-              aria-label="Write a note"
-            />
-            <div className="editor-footer">
-              <span className="shortcut">
-                {editingId !== null && (
-                  <button className="text-button" onClick={cancelEditing} type="button">
-                    Cancel
-                  </button>
-                )}
-                <kbd>Ctrl</kbd> <span>+</span> <kbd>Enter</kbd> <span>to save</span>
-              </span>
-              <button
-                className="save-button"
-                disabled={!draft.trim()}
-                onClick={() => void saveNote()}
-                type="button"
-              >
-                {editingId === null ? "Save note" : "Save changes"}
-                <span aria-hidden="true">↗</span>
-              </button>
-            </div>
-          </div>
-
-          {error && <p className="error-message" role="alert">{error}</p>}
-
-          {suggestedNotes.length > 0 && (
-            <div className="related-section">
-              <p className="eyebrow">YOU'VE THOUGHT ABOUT THIS</p>
-              <div className="related-list">
-                {suggestedNotes.map((note) => (
-                  <button
-                    className="related-note"
-                    key={note.id}
-                    onClick={() => startEditing(note)}
-                    type="button"
-                  >
-                    <span className="related-icon" aria-hidden="true">↗</span>
-                    <span>{preview(note.content)}</span>
-                  </button>
-                  ))}
-              </div>
-            </div>
-          )}
-
-          <p className="privacy-note">
-            Your notes stay here. No account, no sync, no noise.
-          </p>
-        </section>
-
-        <aside className="notes-panel" aria-label="Your notes">
-          <div className="notes-heading">
-            <div>
-              <p className="eyebrow">YOUR SPACE</p>
-              <h2>
-                All notes <span>{notes.length}</span>
-              </h2>
-            </div>
-          </div>
-
-          <label className="search-box">
-            <span className="search-icon" aria-hidden="true">⌕</span>
-            <input
-              ref={searchRef}
-              type="search"
-              value={search}
-              onChange={(event) => setSearch(event.target.value)}
-              placeholder="Find a note"
-              aria-label="Search notes"
-            />
-            <kbd> / </kbd>
-          </label>
-
-          <div className="notes-list" aria-live="polite">
-            {notes.length === 0 ? (
-              <div className="empty-state">
-                <span className="empty-mark" aria-hidden="true">· · ·</span>
-                <p>{search ? "No notes match that search." : "Your first note is waiting."}</p>
-              </div>
-            ) : (
-              notes.map((note) => (
-                <button
-                  className={`note-card${editingId === note.id ? " selected" : ""}`}
-                  key={note.id}
-                  onClick={() => startEditing(note)}
-                  type="button"
-                >
-                  <span className="note-preview">{preview(note.content)}</span>
-                  <span className="note-date">
-                    {editingId === note.id
-                      ? "Editing"
-                      : note.modified_at === note.created_at
-                        ? `Created ${formatDate(note.created_at)}`
-                        : `Updated ${formatDate(note.modified_at)} · Created ${formatDate(note.created_at)}`}
-                  </span>
-                </button>
-              ))
-            )}
-          </div>
-          <p className="notes-footer">A small collection, all yours.</p>
-        </aside>
+    <main className="page">
+      <div className="handle" data-tauri-drag-region>
+        <button
+          aria-label="Close"
+          className="close"
+          onClick={() => void putAway()}
+          tabIndex={-1}
+          type="button"
+        >
+          <svg aria-hidden="true" height="10" viewBox="0 0 10 10" width="10">
+            <path d="M1 1l8 8M9 1L1 9" stroke="currentColor" strokeLinecap="round" />
+          </svg>
+        </button>
       </div>
+
+      <textarea
+        aria-label="Note"
+        autoFocus
+        onChange={(event) => {
+          page.current.text = event.target.value;
+          setText(event.target.value);
+        }}
+        ref={editor}
+        value={text}
+      />
+
+      <footer aria-live="polite">
+        {asking !== null ? (
+          <p>{asking}, or Esc to cancel.</p>
+        ) : error ? (
+          <p className="error">{error}</p>
+        ) : deletedId !== null && !text ? (
+          <button onClick={() => void undoDelete(deletedId)} type="button">
+            <span>Note deleted. Undo</span>
+            <kbd>Ctrl+Z</kbd>
+          </button>
+        ) : (
+          matches.map((note, index) => (
+            <button
+              key={note.id}
+              onClick={() => void switchTo(() => invoke("read_note", { id: note.id }))}
+              type="button"
+            >
+              <span>{firstLine(note.content)}</span>
+              <kbd>Ctrl+{index + 1}</kbd>
+            </button>
+          ))
+        )}
+      </footer>
     </main>
   );
 }
