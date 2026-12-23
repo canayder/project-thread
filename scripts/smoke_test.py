@@ -19,7 +19,7 @@ user32.FindWindowW.restype = ctypes.c_void_p
 user32.GetForegroundWindow.restype = ctypes.c_void_p
 user32.IsWindowVisible.argtypes = [ctypes.c_void_p]
 
-CTRL, SHIFT, ESCAPE, SPACE = 0x11, 0x10, 0x1B, 0x20
+CTRL, SHIFT, ESCAPE, SPACE, MINUS = 0x11, 0x10, 0x1B, 0x20, 0xBD
 DATABASE = Path(os.environ["APPDATA"], "com.projectthread.desktop", "project-thread.sqlite")
 
 
@@ -61,6 +61,15 @@ def notes():
     connection = sqlite3.connect(DATABASE)
     try:
         return [row[0] for row in connection.execute("SELECT content FROM notes ORDER BY id")]
+    finally:
+        connection.close()
+
+
+def placed():
+    connection = sqlite3.connect(DATABASE)
+    try:
+        query = "SELECT count(*) FROM places WHERE group_id IS NOT NULL"
+        return connection.execute(query).fetchone()[0]
     finally:
         connection.close()
 
@@ -107,6 +116,18 @@ def main():
     wait("full start to page in front", in_front)
     time.sleep(1)
     screenshot("blank")
+    write("garden hedge or fence")
+    time.sleep(1)
+    press(CTRL, MINUS)
+    wait("zooming out groups the notes", lambda: placed() == 3)
+    time.sleep(1)
+    screenshot("canvas")
+    press(ESCAPE)
+    time.sleep(0.5)
+    if not visible():
+        sys.exit("FAILED: Esc on the canvas hid the window instead of going back to the page")
+    write(" again")
+    wait("typing works again after the canvas", lambda: notes()[-1] == "garden hedge or fence again")
     subprocess.run([executable], timeout=20, check=False)
     if app.poll() is not None:
         sys.exit("FAILED: a second launch closed the first one")

@@ -1,6 +1,7 @@
+mod arrange;
 mod notes;
 
-use notes::Note;
+use notes::{Canvas, Note};
 use rusqlite::Connection;
 use std::fs;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,6 +18,8 @@ const HIDDEN: &str = "--hidden";
 
 struct AppState {
     connection: Mutex<Connection>,
+    /// Held while arranging, so that two runs never place the same note.
+    arranging: Mutex<()>,
     /// The page is loaded and can save its own text before the window hides or the app quits.
     page_ready: AtomicBool,
 }
@@ -28,6 +31,17 @@ impl AppState {
     ) -> Result<T, String> {
         let connection = self.connection.lock().map_err(|error| error.to_string())?;
         action(&connection).map_err(|error| error.to_string())
+    }
+
+    /// Gives new and changed notes a place. The slow part runs without holding the notes, so
+    /// typing and saving carry on meanwhile.
+    fn arrange(&self) -> Result<(), String> {
+        let _guard = self.arranging.lock().map_err(|error| error.to_string())?;
+        if let Some((items, seen)) = self.notes(notes::to_arrange)? {
+            let arrangement = arrange::arrange(&items);
+            self.notes(|connection| notes::save_arrangement(connection, &arrangement, &seen))?;
+        }
+        Ok(())
     }
 }
 
@@ -75,6 +89,12 @@ fn matching_notes(
     state: State<'_, AppState>,
 ) -> Result<Vec<Note>, String> {
     state.notes(|connection| notes::matching(connection, &text, exclude, 3))
+}
+
+#[tauri::command(async)]
+fn canvas(state: State<'_, AppState>) -> Result<Canvas, String> {
+    state.arrange()?;
+    state.notes(notes::canvas)
 }
 
 fn current_shortcut(app: &AppHandle) -> String {
@@ -131,7 +151,11 @@ fn show_window(app: AppHandle) {
 
 #[tauri::command]
 fn hide_window(window: WebviewWindow) -> Result<(), String> {
-    window.hide().map_err(|error| error.to_string())
+    window.hide().map_err(|error| error.to_string())?;
+    // Tidy up out of sight, so the canvas is ready when it is next opened.
+    let app = window.app_handle().clone();
+    std::thread::spawn(move || app.state::<AppState>().arrange());
+    Ok(())
 }
 
 #[tauri::command]
@@ -274,6 +298,7 @@ pub fn run() {
             notes::purge_deleted(&connection)?;
             app.manage(AppState {
                 connection: Mutex::new(connection),
+                arranging: Mutex::new(()),
                 page_ready: AtomicBool::new(false),
             });
 
@@ -300,6 +325,7 @@ pub fn run() {
             older_note,
             newer_note,
             matching_notes,
+            canvas,
             set_shortcut,
             page_ready,
             show_window,

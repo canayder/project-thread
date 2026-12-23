@@ -1,0 +1,329 @@
+export type Card = { id: number; text: string; group: number | null; x: number; y: number };
+export type CanvasData = { cards: Card[]; titles: Record<string, string> };
+
+/** The canvas point in the middle of the window, and how many pixels one canvas unit takes. */
+export type Camera = { x: number; y: number; scale: number };
+
+// Must match CARD and GAP in src-tauri/src/arrange.rs.
+export const CARD = { width: 240, height: 160 };
+const GAP = 24;
+
+export const MIN_SCALE = 0.02;
+export const MAX_SCALE = 1.8;
+/** Below this, notes are plain shapes and only group titles can be read. */
+export const READABLE = 0.3;
+/** Above this, cards show the note itself instead of its first line in large type. */
+const FULL_TEXT = 0.62;
+
+const FAMILY = '"Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif';
+const PADDING = 16;
+const FULL = { font: `15px ${FAMILY}`, line: 21, lines: 6 };
+const LARGE = { font: `600 24px ${FAMILY}`, line: 30, lines: 4 };
+
+type Theme = { paper: string; card: string; ink: string; quiet: string; edge: string; accent: string };
+const LIGHT: Theme = {
+  paper: "#f7f7f7",
+  card: "#ffffff",
+  ink: "#1f1f1f",
+  quiet: "#6b6b6b",
+  edge: "#dedede",
+  accent: "#3b6fd4",
+};
+const DARK: Theme = {
+  paper: "#141416",
+  card: "#1c1c1e",
+  ink: "#ececec",
+  quiet: "#9b9b9b",
+  edge: "#38383b",
+  accent: "#7ea6f4",
+};
+const HUES = [145, 215, 35, 280, 185, 340, 60, 250];
+
+type Placed = Card & { full?: string[]; large?: string[] };
+export type Group = {
+  id: number | null;
+  title: string;
+  cards: Placed[];
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+};
+
+export type Scene = { cards: Placed[]; groups: Group[] };
+
+export function buildScene(data: CanvasData): Scene {
+  const groups = new Map<number | null, Group>();
+  for (const card of data.cards) {
+    let group = groups.get(card.group);
+    if (!group) {
+      const title = card.group === null ? "Loose notes" : (data.titles[card.group] ?? "");
+      group = {
+        id: card.group,
+        title,
+        cards: [],
+        left: Infinity,
+        top: Infinity,
+        right: -Infinity,
+        bottom: -Infinity,
+      };
+      groups.set(card.group, group);
+    }
+    group.cards.push(card);
+    group.left = Math.min(group.left, card.x - CARD.width / 2);
+    group.right = Math.max(group.right, card.x + CARD.width / 2);
+    group.top = Math.min(group.top, card.y - CARD.height / 2);
+    group.bottom = Math.max(group.bottom, card.y + CARD.height / 2);
+  }
+  return {
+    cards: data.cards,
+    // Large groups first, so their titles win when there isn't room for all of them.
+    groups: [...groups.values()].sort((a, b) => b.cards.length - a.cards.length),
+  };
+}
+
+/** The camera that shows a set of groups, or every group. */
+export function fit(groups: Group[], width: number, height: number, closest = 1): Camera {
+  if (groups.length === 0) return { x: 0, y: 0, scale: 1 };
+  const left = Math.min(...groups.map((group) => group.left));
+  const right = Math.max(...groups.map((group) => group.right));
+  const top = Math.min(...groups.map((group) => group.top));
+  const bottom = Math.max(...groups.map((group) => group.bottom));
+  const scale = Math.min((width - 80) / (right - left), (height - 150) / (bottom - top), closest);
+  return {
+    x: (left + right) / 2,
+    y: (top + bottom) / 2,
+    scale: Math.max(MIN_SCALE, scale),
+  };
+}
+
+export function cardAt(scene: Scene, x: number, y: number): Card | undefined {
+  return scene.cards.find(
+    (card) =>
+      Math.abs(card.x - x) <= CARD.width / 2 && Math.abs(card.y - y) <= CARD.height / 2,
+  );
+}
+
+export function groupAt(scene: Scene, x: number, y: number): Group | undefined {
+  return scene.groups.find((group) =>
+    group.cards.some(
+      (card) =>
+        Math.abs(card.x - x) <= CARD.width / 2 + GAP &&
+        Math.abs(card.y - y) <= CARD.height / 2 + GAP,
+    ),
+  );
+}
+
+function wrap(context: CanvasRenderingContext2D, text: string, style: typeof FULL): string[] {
+  context.font = style.font;
+  const width = CARD.width - 2 * PADDING;
+  const lines: string[] = [];
+  for (const paragraph of text.split("\n")) {
+    let line = "";
+    for (let word of paragraph.split(/\s+/)) {
+      const next = line ? `${line} ${word}` : word;
+      if (context.measureText(next).width <= width) {
+        line = next;
+        continue;
+      }
+      if (line) lines.push(line);
+      // A word wider than the card, such as a link, is cut across lines.
+      while (word.length > 1 && context.measureText(word).width > width) {
+        let end = word.length - 1;
+        while (end > 1 && context.measureText(word.slice(0, end)).width > width) end -= 1;
+        lines.push(word.slice(0, end));
+        word = word.slice(end);
+        if (lines.length > style.lines) break;
+      }
+      line = word;
+      if (lines.length > style.lines) break;
+    }
+    lines.push(line);
+    if (lines.length > style.lines) break;
+  }
+  if (lines.length > style.lines) {
+    lines.length = style.lines;
+    lines[style.lines - 1] = `${lines[style.lines - 1].slice(0, -1).trimEnd()}…`;
+  }
+  return lines;
+}
+
+export type View = {
+  width: number;
+  height: number;
+  ratio: number;
+  dark: boolean;
+  /** The note that was open, and the one under the pointer. */
+  current: number | null;
+  hovered: number | null;
+};
+
+/** Where a group's title was drawn, in window pixels. */
+export type Title = { group: Group; left: number; right: number; y: number };
+
+export function draw(
+  context: CanvasRenderingContext2D,
+  scene: Scene,
+  camera: Camera,
+  view: View,
+): Title[] {
+  const { width, height, ratio } = view;
+  const { scale } = camera;
+  const theme = view.dark ? DARK : LIGHT;
+  const left = camera.x - width / 2 / scale;
+  const top = camera.y - height / 2 / scale;
+  const right = left + width / scale;
+  const bottom = top + height / scale;
+  const inCanvas = () =>
+    context.setTransform(ratio * scale, 0, 0, ratio * scale, -left * scale * ratio, -top * scale * ratio);
+
+  context.setTransform(ratio, 0, 0, ratio, 0, 0);
+  context.fillStyle = theme.paper;
+  context.fillRect(0, 0, width, height);
+  inCanvas();
+
+  const near = scene.groups.filter(
+    (group) =>
+      group.right + GAP > left &&
+      group.left - GAP < right &&
+      group.bottom + GAP > top &&
+      group.top - GAP < bottom,
+  );
+  const seen = new Map<Group, Placed[]>();
+  for (const group of near) {
+    seen.set(
+      group,
+      group.cards.filter(
+        (card) =>
+          card.x + CARD.width / 2 + GAP > left &&
+          card.x - CARD.width / 2 - GAP < right &&
+          card.y + CARD.height / 2 + GAP > top &&
+          card.y - CARD.height / 2 - GAP < bottom,
+      ),
+    );
+  }
+
+  const readable = scale >= READABLE;
+  for (const [group, cards] of seen) {
+    if (group.id !== null) {
+      // The area behind a group is every card's shape, grown until neighbours touch.
+      const hue = HUES[group.id % HUES.length];
+      context.fillStyle = view.dark ? `hsl(${hue} 22% 17%)` : `hsl(${hue} 42% 92%)`;
+      context.beginPath();
+      for (const card of cards) {
+        const x = card.x - CARD.width / 2 - GAP;
+        const y = card.y - CARD.height / 2 - GAP;
+        const w = CARD.width + 2 * GAP;
+        const h = CARD.height + 2 * GAP;
+        if (readable) context.roundRect(x, y, w, h, 32);
+        else context.rect(x, y, w, h);
+      }
+      context.fill();
+    }
+    context.beginPath();
+    for (const card of cards) {
+      const x = card.x - CARD.width / 2;
+      const y = card.y - CARD.height / 2;
+      if (readable) context.roundRect(x, y, CARD.width, CARD.height, 12);
+      else context.rect(x, y, CARD.width, CARD.height);
+    }
+    const tinted = !readable && group.id !== null;
+    const hue = HUES[(group.id ?? 0) % HUES.length];
+    context.fillStyle = tinted
+      ? view.dark ? `hsl(${hue} 26% 36%)` : `hsl(${hue} 38% 76%)`
+      : theme.card;
+    context.fill();
+    if (readable || group.id === null) {
+      context.strokeStyle = theme.edge;
+      context.lineWidth = 1 / scale;
+      context.stroke();
+    }
+  }
+
+  context.textBaseline = "alphabetic";
+  context.textAlign = "left";
+  for (const cards of seen.values()) {
+    for (const card of cards) {
+      if (card.id === view.current || (readable && card.id === view.hovered)) {
+        context.strokeStyle = card.id === view.current ? theme.accent : theme.quiet;
+        context.lineWidth = (card.id === view.current ? 2 : 1) / scale;
+        context.beginPath();
+        context.roundRect(
+          card.x - CARD.width / 2,
+          card.y - CARD.height / 2,
+          CARD.width,
+          CARD.height,
+          12,
+        );
+        context.stroke();
+      }
+      if (!readable) continue;
+      const full = scale >= FULL_TEXT;
+      const style = full ? FULL : LARGE;
+      const lines = full
+        ? (card.full ??= wrap(context, card.text, FULL))
+        : (card.large ??= wrap(context, card.text.split("\n", 1)[0], LARGE));
+      context.font = style.font;
+      context.fillStyle = theme.ink;
+      lines.forEach((line, index) =>
+        context.fillText(
+          line,
+          card.x - CARD.width / 2 + PADDING,
+          card.y - CARD.height / 2 + PADDING + style.line * (index + 0.75),
+        ),
+      );
+    }
+  }
+
+  // Titles keep one size on screen, so they can be read however far out you are.
+  context.setTransform(ratio, 0, 0, ratio, 0, 0);
+  context.textAlign = "center";
+  context.lineJoin = "round";
+  const taken: Title[] = [];
+  for (const group of near) {
+    if (!group.title) continue;
+    const size = group.id === null ? 14 : 17;
+    context.font = `${group.id === null ? 400 : 600} ${size}px ${FAMILY}`;
+    const half = context.measureText(group.title).width / 2;
+    const across = (group.right - group.left) * scale;
+    const middle = ((group.left + group.right) / 2 - left) * scale;
+    // While part of a large group fills the window, its title stays in sight at the edge.
+    const x =
+      across > width
+        ? Math.min(Math.max(width / 2, (group.left - left) * scale + half), (group.right - left) * scale - half)
+        : middle;
+    const edge = (group.top - GAP - top) * scale - 10;
+    let y = Math.min(Math.max(edge, 58), (group.bottom - top) * scale - 8);
+    if (y < 0 || y > height + size || x + half < 0 || x - half > width) continue;
+    const clashes = () =>
+      taken.some(
+        (other) =>
+          Math.abs(other.y - y) < 24 && other.left < x + half + 8 && other.right > x - half - 8,
+      );
+    const over = y > edge;
+    if (clashes()) {
+      // Try under the group before leaving the title out.
+      if (over) continue;
+      y = (group.bottom + GAP - top) * scale + size + 4;
+      if (clashes()) continue;
+    }
+    taken.push({ group, left: x - half, right: x + half, y });
+    if (over) {
+      // The title is over the group's own notes, so it needs a background.
+      context.fillStyle = theme.paper;
+      context.strokeStyle = theme.edge;
+      context.lineWidth = 1;
+      context.beginPath();
+      context.roundRect(x - half - 12, y - 21, 2 * half + 24, 30, 15);
+      context.fill();
+      context.stroke();
+    } else {
+      context.strokeStyle = theme.paper;
+      context.lineWidth = 5;
+      context.strokeText(group.title, x, y);
+    }
+    context.fillStyle = group.id === null ? theme.quiet : theme.ink;
+    context.fillText(group.title, x, y);
+  }
+  return taken;
+}

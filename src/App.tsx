@@ -1,6 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useRef, useState } from "react";
+import Canvas from "./Canvas";
+import type { CanvasData } from "./scene";
 import { shortcutFrom } from "./shortcut";
 
 type Note = { id: number; content: string };
@@ -24,6 +26,8 @@ export default function App() {
   const [deletedId, setDeletedId] = useState<number | null>(null);
   const [asking, setAsking] = useState<string | null>(null);
   const [error, setError] = useState("");
+  const [canvas, setCanvas] = useState<CanvasData | null>(null);
+  const openingCanvas = useRef(false);
 
   /** Runs one change at a time, so a page's first save finishes before anything else needs its id. */
   const inOrder = useCallback(<T,>(action: () => Promise<T>): Promise<T> => {
@@ -49,6 +53,7 @@ export default function App() {
     try {
       await action();
     } catch (reason) {
+      setCanvas(null);
       setError(`That didn't work, and your text is still here. ${String(reason)}`);
       void invoke("show_window");
     }
@@ -62,6 +67,7 @@ export default function App() {
     setMatches([]);
     setDeletedId(null);
     setError("");
+    setCanvas(null);
     requestAnimationFrame(() => {
       const element = editor.current;
       if (!element) return;
@@ -101,6 +107,28 @@ export default function App() {
         else otherwise?.();
       }),
     [attempt, open, save],
+  );
+
+  /** Pulls back from the page to all notes. */
+  const zoomOut = useCallback(async () => {
+    if (openingCanvas.current) return;
+    openingCanvas.current = true;
+    await attempt(async () => {
+      const from = page.current;
+      await save(from);
+      const notes = await invoke<CanvasData>("canvas");
+      // The page may have been put away or switched in the meantime.
+      if (page.current === from) setCanvas(notes);
+    });
+    openingCanvas.current = false;
+  }, [attempt, save]);
+
+  const openFromCanvas = useCallback(
+    (id: number) => {
+      if (id === page.current.id) open(page.current);
+      else void switchTo(() => invoke("read_note", { id }), () => setCanvas(null));
+    },
+    [open, switchTo],
   );
 
   const deleteNote = useCallback(
@@ -147,7 +175,10 @@ export default function App() {
     const listeners = [
       listen("put-away", () => void putAway()),
       listen("new-note", () => void newNote()),
-      listen("change-shortcut", () => setAsking("Press a new shortcut")),
+      listen("change-shortcut", () => {
+        setCanvas(null);
+        setAsking("Press a new shortcut");
+      }),
       listen("quit", () =>
         attempt(async () => {
           await save(page.current);
@@ -165,15 +196,25 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    const focusEditor = () => editor.current?.focus();
+    const focusEditor = () => {
+      if (!canvas) editor.current?.focus();
+    };
+    // Ctrl with the wheel is also how a pinch on a touchpad arrives.
+    const onWheel = (event: WheelEvent) => {
+      if (canvas || !event.ctrlKey) return;
+      event.preventDefault();
+      if (event.deltaY > 0) void zoomOut();
+    };
+    window.addEventListener("wheel", onWheel, { passive: false });
     const saveNow = () => void attempt(() => save(page.current));
     window.addEventListener("focus", focusEditor);
     window.addEventListener("blur", saveNow);
     return () => {
+      window.removeEventListener("wheel", onWheel);
       window.removeEventListener("focus", focusEditor);
       window.removeEventListener("blur", saveNow);
     };
-  }, [attempt, save]);
+  }, [attempt, canvas, save, zoomOut]);
 
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
@@ -194,6 +235,11 @@ export default function App() {
       }
 
       if (event.isComposing) return;
+      if (canvas) {
+        if (event.key === "Escape") return handle(() => open(page.current));
+        if (event.ctrlKey && !event.altKey && event.key === "n") return handle(newNote);
+        return;
+      }
       if (event.key === "Escape") return handle(putAway);
 
       if (event.altKey && !event.ctrlKey && !event.shiftKey) {
@@ -215,6 +261,7 @@ export default function App() {
       if (!event.ctrlKey || event.altKey || event.shiftKey) return;
       const match = matches[Number(event.key) - 1];
       if (match) return handle(() => switchTo(() => invoke("read_note", { id: match.id })));
+      if (event.key === "-") return handle(zoomOut);
       if (event.key === "n") return handle(newNote);
       if (event.key === "d") return handle(deleteNote);
       if (event.key === "z" && deletedId !== null && !text) {
@@ -224,10 +271,12 @@ export default function App() {
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [asking, deleteNote, deletedId, matches, newNote, open, putAway, switchTo, text, undoDelete]);
+  }, [asking, canvas, deleteNote, deletedId, matches, newNote, open, putAway, switchTo, text, undoDelete, zoomOut]);
 
   return (
     <main className="page">
+      {canvas && <Canvas current={page.current.id} data={canvas} onOpen={openFromCanvas} />}
+
       <div className="handle" data-tauri-drag-region>
         <button
           aria-label="Close"
@@ -240,9 +289,27 @@ export default function App() {
             <path d="M1 1l8 8M9 1L1 9" stroke="currentColor" strokeLinecap="round" />
           </svg>
         </button>
+        {!canvas && (
+          <button
+            aria-label="All notes"
+            className="all"
+            onClick={() => void zoomOut()}
+            tabIndex={-1}
+            title="All notes (Ctrl+-)"
+            type="button"
+          >
+            <svg aria-hidden="true" fill="currentColor" height="12" viewBox="0 0 12 12" width="12">
+              <rect height="4.5" rx="1" width="4.5" x="0.5" y="0.5" />
+              <rect height="4.5" rx="1" width="4.5" x="7" y="0.5" />
+              <rect height="4.5" rx="1" width="4.5" x="0.5" y="7" />
+              <rect height="4.5" rx="1" width="4.5" x="7" y="7" />
+            </svg>
+          </button>
+        )}
       </div>
 
       <textarea
+        aria-hidden={canvas !== null}
         aria-label="Note"
         autoFocus
         onChange={(event) => {
