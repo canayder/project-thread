@@ -19,8 +19,8 @@ use tauri::{AppHandle, Emitter, Manager};
 const QUIET: Duration = Duration::from_millis(800);
 /// The model leaves memory after this long with nothing to do and the window hidden.
 const IDLE: Duration = Duration::from_secs(60);
-/// Lets the app finish opening before anything else starts.
-const AFTER_START: Duration = Duration::from_secs(5);
+/// The model is fetched this long after the page has opened, so that it doesn't slow that down.
+const AFTER_OPENING: Duration = Duration::from_secs(15);
 /// Matching looks at this many characters before the end, which is where someone is writing.
 const RECENT: usize = 400;
 
@@ -139,7 +139,10 @@ pub fn start(app: &AppHandle, wakes: Receiver<()>, files: Files) {
     let folder = files.model.clone();
     let handle = app.clone();
     thread::spawn(move || {
-        thread::sleep(AFTER_START);
+        while !handle.state::<AppState>().page_ready.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_secs(1));
+        }
+        thread::sleep(AFTER_OPENING);
         fetch_model(&handle, &folder);
     });
     let handle = app.clone();
