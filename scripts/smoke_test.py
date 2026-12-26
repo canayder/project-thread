@@ -20,7 +20,7 @@ user32.FindWindowW.restype = ctypes.c_void_p
 user32.GetForegroundWindow.restype = ctypes.c_void_p
 user32.IsWindowVisible.argtypes = [ctypes.c_void_p]
 
-CTRL, SHIFT, ESCAPE, SPACE, MINUS, N = 0x11, 0x10, 0x1B, 0x20, 0xBD, 0x4E
+CTRL, SHIFT, ESCAPE, SPACE, MINUS, N, ENTER = 0x11, 0x10, 0x1B, 0x20, 0xBD, 0x4E, 0x0D
 READ_PAGES = "SELECT count(*) FROM links WHERE title LIKE '%Tulip%'"
 DATABASE = Path(os.environ["APPDATA"], "com.projectthread.desktop", "project-thread.sqlite")
 
@@ -65,7 +65,7 @@ def explain():
     held = [key for key in range(1, 255) if user32.GetAsyncKeyState(key) & 0x8000]
     print("keys held:", held, flush=True)
     connection = sqlite3.connect(DATABASE)
-    for table in ("notes", "links"):
+    for table in ("notes", "links", "reminders"):
         print(f"{table}:", connection.execute(f"SELECT * FROM {table}").fetchall(), flush=True)
     connection.close()
 
@@ -114,6 +114,50 @@ def placed():
 
 def by_meaning():
     return number("SELECT count(*) FROM settings WHERE key = 'grouped_by'") == 1
+
+
+def notifications():
+    """How many of the app's notifications Windows is holding."""
+    script = (
+        "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications,"
+        " ContentType=WindowsRuntime]::History.GetHistory('com.projectthread.desktop').Count"
+    )
+    command = ["powershell", "-NoProfile", "-Command", script]
+    return int(subprocess.run(command, capture_output=True, text=True).stdout.strip() or 0)
+
+
+def reminders():
+    """Tries checkboxes and a reminder on the blank page that is in front."""
+    write("water the tulips, remind me in 1 minute")
+    press(ENTER)
+    write("/checkbox")
+    press(ENTER)
+    write("fill the can")
+    press(ENTER)
+    write("feed")
+    note = "water the tulips, remind me in 1 minute\n\u2610 fill the can\n\u2610 feed"
+    wait("checkboxes and text saved", lambda: notes()[-1] == note)
+    wait("reminder kept", lambda: number("SELECT count(*) FROM reminders") == 1)
+    time.sleep(1)
+    screenshot("reminder")
+    waiting = "SELECT count(*) FROM reminders WHERE ifnull(due_at, snoozed_until) IS NOT NULL"
+    wait("reminder shown", lambda: number(waiting) == 0, seconds=70)
+    time.sleep(2)
+    screenshot("notification")
+    if notifications() != 1:
+        sys.exit("FAILED: Windows has no notification from the app")
+    press(ESCAPE)
+    wait("Esc hides the page after a reminder", lambda: not visible())
+    # What the buttons on the notification open.
+    os.startfile("project-thread:snooze/1/10")
+    wait("snoozed from the notification", lambda: number(waiting) == 1)
+    time.sleep(1)
+    if visible():
+        sys.exit("FAILED: snoozing opened the window")
+    os.startfile(f"project-thread:open/{number('SELECT note_id FROM reminders')}")
+    wait("note opened from the notification", in_front)
+    time.sleep(1)
+    screenshot("note from the notification")
 
 
 def memory(app, when):
@@ -211,6 +255,7 @@ def main():
     memory(app, "a minute after hiding")
     press(CTRL, SHIFT, SPACE)
     wait("shortcut to page in front after a rest", in_front)
+    reminders()
     app.kill()
     app.wait()
 

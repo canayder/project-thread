@@ -89,7 +89,7 @@ impl Worker {
                 *self.model.lock().map_err(|error| error.to_string())? = Some(model);
             }
             let meaning = match self.model.lock().map_err(|error| error.to_string())?.as_mut() {
-                Some(model) => model.meaning(&links::with_pages(&note.content, &pages))?,
+                Some(model) => model.meaning(&notes::about(&note.content, &pages))?,
                 None => continue,
             };
             self.with(|connection| {
