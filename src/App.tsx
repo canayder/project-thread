@@ -2,11 +2,15 @@ import { invoke } from "@tauri-apps/api/core";
 import { flushSync } from "react-dom";
 import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { boxAt } from "./boxes";
 import Canvas from "./Canvas";
+import { editFor, hintFor, toggleBoxes, type Edit } from "./lists";
 import type { CanvasData } from "./scene";
 import { shortcutFrom } from "./shortcut";
 
 type Note = { id: number; content: string };
+
+type Reminder = { id: number; text: string };
 
 /** The note being written. It has no id until its first save. */
 type Page = { id: number | null; text: string; saved: string };
@@ -16,7 +20,14 @@ const MATCH_DELAY = 80;
 
 const blankPage = (): Page => ({ id: null, text: "", saved: "" });
 const pageOf = (note: Note): Page => ({ id: note.id, text: note.content, saved: note.content });
-const firstLine = (content: string) => content.trim().split("\n", 1)[0];
+const firstLine = (content: string) => content.trim().split("\n", 1)[0].replace(/^[☐☑•] +/, "");
+
+/** Changes the text the way typing does, so that Ctrl+Z takes it back. */
+function type(element: HTMLTextAreaElement, { from, to, insert }: Edit) {
+  element.focus();
+  element.setSelectionRange(from, to);
+  document.execCommand(insert ? "insertText" : "delete", false, insert);
+}
 
 export default function App() {
   const editor = useRef<HTMLTextAreaElement>(null);
@@ -24,6 +35,8 @@ export default function App() {
   const queue = useRef<Promise<unknown>>(Promise.resolve());
   const [text, setText] = useState("");
   const [matches, setMatches] = useState<Note[]>([]);
+  const [reminders, setReminders] = useState<Reminder[]>([]);
+  const [hint, setHint] = useState<string | null>(null);
   const [deletedId, setDeletedId] = useState<number | null>(null);
   const [asking, setAsking] = useState<string | null>(null);
   const [error, setError] = useState("");
@@ -37,6 +50,13 @@ export default function App() {
     return result;
   }, []);
 
+  const showReminders = useCallback(async () => {
+    const { current } = page;
+    const found =
+      current.id === null ? [] : await invoke<Reminder[]>("reminders_of", { note: current.id });
+    if (page.current === current) setReminders(found);
+  }, []);
+
   const save = useCallback(
     (target: Page) =>
       inOrder(async () => {
@@ -45,8 +65,9 @@ export default function App() {
         target.id = await invoke<number | null>("save_note", { id: target.id, content });
         target.saved = content;
         setError("");
+        if (target === page.current) await showReminders();
       }),
-    [inOrder],
+    [inOrder, showReminders],
   );
 
   /** Shows what went wrong and leaves the text on the page. */
@@ -68,16 +89,19 @@ export default function App() {
     flushSync(() => {
       setText(next.text);
       setMatches([]);
+      setReminders([]);
+      setHint(null);
       setDeletedId(null);
       setError("");
       setCanvas(null);
     });
+    void showReminders().catch(() => undefined);
     const element = editor.current;
     if (!element) return;
     element.focus();
     element.setSelectionRange(next.text.length, next.text.length);
     element.scrollTop = element.scrollHeight;
-  }, [attempt, save]);
+  }, [attempt, save, showReminders]);
 
   const putAway = useCallback(
     () =>
@@ -124,6 +148,20 @@ export default function App() {
     });
     openingCanvas.current = false;
   }, [attempt, save]);
+
+  const openNote = useCallback(
+    (id: number) => switchTo(() => invoke("read_note", { id })),
+    [switchTo],
+  );
+
+  const cancelReminder = useCallback(
+    (id: number) =>
+      attempt(async () => {
+        await invoke("cancel_reminder", { id });
+        await showReminders();
+      }),
+    [attempt, showReminders],
+  );
 
   const openFromCanvas = useCallback(
     (id: number) => {
@@ -177,6 +215,9 @@ export default function App() {
     const listeners = [
       listen("put-away", () => void putAway()),
       listen("new-note", () => void newNote()),
+      listen<number>("open-note", ({ payload }) => void openNote(payload)),
+      // One was shown or snoozed.
+      listen("reminders", () => void showReminders()),
       listen("change-shortcut", () => {
         setCanvas(null);
         setAsking("Press a new shortcut");
@@ -189,7 +230,7 @@ export default function App() {
       ),
     ];
     return () => listeners.forEach((listener) => void listener.then((stop) => stop()));
-  }, [attempt, newNote, putAway, save]);
+  }, [attempt, newNote, openNote, putAway, save, showReminders]);
 
   useEffect(() => {
     if (!canvas) return;
@@ -209,10 +250,13 @@ export default function App() {
   }, [canvas]);
 
   useEffect(() => {
-    void invoke<string | null>("page_ready").then((taken) => {
-      if (taken) setAsking(`Another app uses ${taken}. Press a new shortcut`);
-    });
-  }, []);
+    void invoke<{ taken: string | null; note: number | null }>("page_ready").then(
+      ({ taken, note }) => {
+        if (taken) setAsking(`Another app uses ${taken}. Press a new shortcut`);
+        if (note !== null) void openNote(note);
+      },
+    );
+  }, [openNote]);
 
   useEffect(() => {
     const focusEditor = () => {
@@ -327,6 +371,30 @@ export default function App() {
             </svg>
           </button>
         )}
+        {!canvas && (
+          <button
+            aria-label="Checkbox"
+            className="box"
+            onClick={() => {
+              const element = editor.current;
+              if (!element) return;
+              const { selectionEnd, selectionStart, value } = element;
+              const edit = toggleBoxes(value, selectionStart, selectionEnd);
+              type(element, edit);
+              if (selectionStart === selectionEnd) return;
+              // The lines stay selected, so another click takes the boxes away again.
+              element.setSelectionRange(edit.from, edit.from + edit.insert.length);
+            }}
+            tabIndex={-1}
+            title="Checkbox (or type /checkbox)"
+            type="button"
+          >
+            <svg aria-hidden="true" fill="none" height="12" viewBox="0 0 12 12" width="12">
+              <rect height="10" rx="2" stroke="currentColor" width="10" x="1" y="1" />
+              <path d="M3.5 6l2 2 3-4" stroke="currentColor" strokeLinecap="round" />
+            </svg>
+          </button>
+        )}
         <button
           aria-label="New note"
           className="new"
@@ -348,6 +416,28 @@ export default function App() {
         onChange={(event) => {
           page.current.text = event.target.value;
           setText(event.target.value);
+          setHint(hintFor(event.target.value, event.target.selectionStart));
+        }}
+        onClick={({ clientX, clientY, currentTarget: element }) => {
+          const box = boxAt(element, clientX, clientY);
+          if (box === null) return;
+          type(element, { from: box, to: box + 1, insert: element.value[box] === "☐" ? "☑" : "☐" });
+          // Ready to go on writing at the end of the item.
+          const end = element.value.indexOf("\n", box);
+          const caret = end < 0 ? element.value.length : end;
+          element.setSelectionRange(caret, caret);
+        }}
+        onKeyDown={(event) => {
+          const { altKey, ctrlKey, currentTarget: element, key, metaKey, shiftKey } = event;
+          if (altKey || ctrlKey || metaKey || shiftKey || event.nativeEvent.isComposing) return;
+          const edit = editFor(key, element.value, element.selectionStart, element.selectionEnd);
+          if (!edit) return;
+          event.preventDefault();
+          type(element, edit);
+        }}
+        onMouseMove={({ clientX, clientY, currentTarget: element }) => {
+          const over = boxAt(element, clientX, clientY) !== null;
+          element.style.cursor = over ? "pointer" : "";
         }}
         ref={editor}
         value={text}
@@ -364,16 +454,38 @@ export default function App() {
             <kbd>Ctrl+Z</kbd>
           </button>
         ) : (
-          matches.map((note, index) => (
-            <button
-              key={note.id}
-              onClick={() => void switchTo(() => invoke("read_note", { id: note.id }))}
-              type="button"
-            >
-              <span>{firstLine(note.content)}</span>
-              <kbd>Ctrl+{index + 1}</kbd>
-            </button>
-          ))
+          <>
+            {reminders.map(({ id, text }) => (
+              <p className="reminder" key={id}>
+                {text}
+                <button
+                  aria-label="Cancel reminder"
+                  onClick={() => void cancelReminder(id)}
+                  tabIndex={-1}
+                  title="Cancel reminder"
+                  type="button"
+                >
+                  <svg aria-hidden="true" height="8" viewBox="0 0 10 10" width="8">
+                    <path d="M1 1l8 8M9 1L1 9" stroke="currentColor" strokeLinecap="round" />
+                  </svg>
+                </button>
+              </p>
+            ))}
+            {hint ? (
+              <p>{hint}</p>
+            ) : (
+              matches.map((note, index) => (
+                <button
+                  key={note.id}
+                  onClick={() => void switchTo(() => invoke("read_note", { id: note.id }))}
+                  type="button"
+                >
+                  <span>{firstLine(note.content)}</span>
+                  <kbd>Ctrl+{index + 1}</kbd>
+                </button>
+              ))
+            )}
+          </>
         )}
       </footer>
     </main>

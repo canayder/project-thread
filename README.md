@@ -35,6 +35,22 @@ The app starts with Windows and waits in the tray. `Ctrl+Shift+Space` opens a bl
 
 On the canvas, scroll to zoom and drag to move around. Click a group to go closer, or a note to open it. `0` shows everything, and `Esc` goes back to the page. Notes are grouped by what they are about, in English, Turkish or a mix of the two. A note in a group keeps its place unless you rewrite it to be about something else.
 
+## Reminders
+
+Write when you want to be reminded anywhere in a note, in English or Turkish:
+
+- "remind me next Saturday", "remind this tomorrow 11am", "remind me in 20 minutes"
+- "yarın 11'de hatırlat", "2 saat sonra hatırlat"
+- "remind me every Monday at 9", "remind me every other week", "her sabah hatırlat"
+
+The line under the page shows what the app understood, and the x cancels it. Changing the words changes the reminder. Without a time, it is at 09:00. "This Saturday" is the coming one, and "next Saturday" is in the week after this one. Dates are read day first, so 3/2 is 3 February.
+
+A Windows notification appears when it is time. Click it to open the note, or snooze it for 10 minutes, an hour, or until 09:00 tomorrow. The app has to be running in the tray. A reminder missed while it wasn't appears at the next start.
+
+## Checkboxes and lists
+
+Type `/checkbox` or `[]` and a space, or use the checkbox button, to give a line a checkbox. Click the box to tick it. `/list`, or `-` and a space, starts a list. `Enter` adds the next item, and `Enter` on an empty one ends the list. Ticking a line also stops a reminder on it, unless the reminder repeats.
+
 ## How it knows what a note is about
 
 A small language model, [EmbeddingGemma](https://huggingface.co/onnx-community/embeddinggemma-300m-ONNX), runs on your computer, so notes never leave it. The app downloads the model by itself the first time it runs, which is about 200 MB. Until that is done, notes are grouped by the words they share. Gemma is provided under and subject to the [Gemma Terms of Use](https://ai.google.dev/gemma/terms).

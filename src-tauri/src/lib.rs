@@ -3,12 +3,18 @@ mod links;
 mod meaning;
 mod model_files;
 mod notes;
+mod notify;
+mod phrases;
+mod reminders;
 mod worker;
 
 use notes::{Canvas, Note};
+use reminders::{Click, Reminder};
 use rusqlite::Connection;
+use serde::Serialize;
 use std::fs;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Sender};
 use std::sync::Mutex;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -28,6 +34,9 @@ struct AppState {
     page_ready: AtomicBool,
     /// The page was asked for before it had loaded.
     wanted: AtomicBool,
+    /// The note to open once the page has loaded, from a click on a notification.
+    wanted_note: Mutex<Option<i64>>,
+    reminders: Sender<()>,
 }
 
 impl AppState {
@@ -46,7 +55,14 @@ fn save_note(
     content: String,
     state: State<'_, AppState>,
 ) -> Result<Option<i64>, String> {
-    let id = state.notes(|connection| notes::save(connection, id, &content))?;
+    let id = state.notes(|connection| {
+        let id = notes::save(connection, id, &content)?;
+        if let Some(id) = id {
+            reminders::update(connection, id, &content, reminders::now())?;
+        }
+        Ok(id)
+    })?;
+    let _ = state.reminders.send(());
     state.worker.wake(true);
     Ok(id)
 }
@@ -80,12 +96,22 @@ fn newer_note(id: i64, state: State<'_, AppState>) -> Result<Option<Note>, Strin
 }
 
 #[tauri::command(async)]
+fn reminders_of(note: i64, state: State<'_, AppState>) -> Result<Vec<Reminder>, String> {
+    state.notes(|connection| reminders::of_note(connection, note))
+}
+
+#[tauri::command(async)]
+fn cancel_reminder(id: i64, state: State<'_, AppState>) -> Result<(), String> {
+    state.notes(|connection| reminders::cancel(connection, id))
+}
+
+#[tauri::command(async)]
 fn matching_notes(
     text: String,
     exclude: Option<i64>,
     state: State<'_, AppState>,
 ) -> Result<Vec<Note>, String> {
-    let text = state.notes(|connection| Ok(links::with_pages(&text, &notes::pages(connection)?)))?;
+    let text = state.notes(|connection| Ok(notes::about(&text, &notes::pages(connection)?)))?;
     let meaning = state.worker.meaning(&text);
     state.notes(|connection| notes::matching(connection, &text, meaning.as_ref(), exclude, 3))
 }
@@ -129,10 +155,17 @@ fn set_shortcut(shortcut: String, app: AppHandle) -> Result<(), String> {
         .notes(|connection| notes::set_setting(connection, "shortcut", &shortcut))
 }
 
-/// The page calls this once it can take text. It answers with the shortcut that another app is
-/// already using, if there is one, so the page can ask for a different one.
+#[derive(Serialize)]
+struct Start {
+    /// The shortcut, if another app is already using it, so the page can ask for a different one.
+    taken: Option<String>,
+    /// The note to open.
+    note: Option<i64>,
+}
+
+/// The page calls this once it can take text.
 #[tauri::command]
-fn page_ready(app: AppHandle) -> Option<String> {
+fn page_ready(app: AppHandle) -> Start {
     let state = app.state::<AppState>();
     state.page_ready.store(true, Ordering::Relaxed);
     let wanted = state.wanted.swap(false, Ordering::Relaxed);
@@ -140,10 +173,11 @@ fn page_ready(app: AppHandle) -> Option<String> {
     // Anything left over from last time, such as notes that were never read.
     state.worker.wake(false);
     let taken = !app.global_shortcut().is_registered(shortcut.as_str());
-    if taken || wanted || !std::env::args().any(|argument| argument == HIDDEN) {
+    if taken || wanted || !quiet(std::env::args()) {
         show(&app);
     }
-    taken.then_some(shortcut)
+    let note = state.wanted_note.lock().ok().and_then(|mut note| note.take());
+    Start { taken: taken.then_some(shortcut), note }
 }
 
 #[tauri::command]
@@ -176,6 +210,29 @@ fn show(app: &AppHandle) {
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
+    }
+}
+
+/// Whether the app was started without anyone asking to see it.
+fn quiet(arguments: impl IntoIterator<Item = String>) -> bool {
+    let arguments: Vec<String> = arguments.into_iter().collect();
+    arguments.iter().any(|argument| argument == HIDDEN)
+        || matches!(reminders::click(arguments), Some(Click::Snooze { .. } | Click::Tomorrow { .. }))
+}
+
+/// Does what a click on a notification asks for.
+fn answer(app: &AppHandle, click: &Click) {
+    let state = app.state::<AppState>();
+    if let Click::Open { note } = click {
+        if state.page_ready.load(Ordering::Relaxed) {
+            let _ = app.emit("open-note", note);
+        } else if let Ok(mut wanted) = state.wanted_note.lock() {
+            *wanted = Some(*note);
+        }
+    } else if let Some((id, until)) = reminders::until(click, reminders::now()) {
+        let _ = state.notes(|connection| reminders::snooze(connection, id, until));
+        let _ = state.reminders.send(());
+        let _ = app.emit("reminders", ());
     }
 }
 
@@ -280,7 +337,10 @@ pub fn run() {
     tauri::Builder::default()
         // Must come first, so that a second launch hands over before doing anything else.
         .plugin(tauri_plugin_single_instance::init(|app, arguments, _| {
-            if !arguments.iter().any(|argument| argument == HIDDEN) {
+            if let Some(click) = reminders::click(arguments.clone()) {
+                answer(app, &click);
+            }
+            if !quiet(arguments) {
                 show(app);
             }
         }))
@@ -309,15 +369,22 @@ pub fn run() {
             let second = Connection::open(&file)?;
             notes::initialize(&second)?;
             let (worker, wakes) = Worker::new(second);
+            let (remind, reminded) = channel();
             app.manage(AppState {
                 connection: Mutex::new(connection),
                 worker,
                 page_ready: AtomicBool::new(false),
                 wanted: AtomicBool::new(false),
+                wanted_note: Mutex::new(None),
+                reminders: remind,
             });
 
             let handle = app.handle();
             worker::start(handle, wakes, Files::locate(handle)?);
+            if let Some(click) = reminders::click(std::env::args()) {
+                answer(handle, &click);
+            }
+            reminders::start(handle, reminded);
             enable_autostart_once(handle);
             build_tray(handle)?;
             let shortcut = current_shortcut(handle);
@@ -339,6 +406,8 @@ pub fn run() {
             read_note,
             older_note,
             newer_note,
+            reminders_of,
+            cancel_reminder,
             matching_notes,
             canvas,
             set_shortcut,

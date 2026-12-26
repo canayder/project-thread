@@ -1,7 +1,7 @@
 use crate::arrange::{Arrangement, Item, Place};
 use crate::meaning::{self, Meaning};
 use crate::links::{self, Outcome, Page, Pages};
-use crate::model_files;
+use crate::{model_files, phrases};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -134,6 +134,25 @@ pub fn initialize(connection: &Connection) -> rusqlite::Result<()> {
              DELETE FROM meanings
              WHERE note_id IN (SELECT id FROM notes WHERE content LIKE '%http%');
              PRAGMA user_version = 5;
+             COMMIT;",
+        )?;
+    }
+    if version < 6 {
+        connection.execute_batch(
+            "BEGIN;
+             -- Times are local. A reminder that is over or cancelled keeps its row without times,
+             -- so that the same words in the note don't start it again.
+             CREATE TABLE reminders (
+                 id INTEGER PRIMARY KEY,
+                 note_id INTEGER NOT NULL REFERENCES notes (id) ON DELETE CASCADE,
+                 words TEXT NOT NULL,
+                 line TEXT NOT NULL,
+                 due_at TEXT,
+                 repeats TEXT,
+                 snoozed_until TEXT,
+                 UNIQUE (note_id, words)
+             );
+             PRAGMA user_version = 6;
              COMMIT;",
         )?;
     }
@@ -310,6 +329,11 @@ pub fn matching(
             Ok(Note { content: links::with_titles(&note.content, &pages), ..note })
         })
         .collect()
+}
+
+/// The part of a note that says what it is about, with the pages behind its links.
+pub fn about(content: &str, pages: &Pages) -> String {
+    links::with_pages(&phrases::subject(content), pages)
 }
 
 /// What is known about the pages behind links.
@@ -507,7 +531,7 @@ pub fn to_arrange(connection: &Connection, afresh: bool) -> rusqlite::Result<Opt
                 seen.insert(id, modified_at);
             }
             let meaning = row.get_ref(8)?.as_blob_or_null()?.map(meaning::from_bytes);
-            let content = links::with_pages(&row.get::<_, String>(1)?, &pages);
+            let content = about(&row.get::<_, String>(1)?, &pages);
             Ok(Item { id, content, place, changed, meaning })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
