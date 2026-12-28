@@ -1,17 +1,24 @@
 export type Card = { id: number; text: string; group: number | null; x: number; y: number };
-export type CanvasData = { cards: Card[]; titles: Record<string, string> };
+/** `empty` holds the places of groups that have a title and no notes. */
+export type CanvasData = {
+  cards: Card[];
+  titles: Record<string, string>;
+  empty: { id: number; x: number; y: number }[];
+};
 
 /** The canvas point in the middle of the window, and how many pixels one canvas unit takes. */
 export type Camera = { x: number; y: number; scale: number };
 
 // Must match CARD and GAP in src-tauri/src/arrange.rs.
 export const CARD = { width: 240, height: 160 };
-const GAP = 24;
+export const GAP = 24;
 
 export const MIN_SCALE = 0.02;
 export const MAX_SCALE = 1.8;
 /** Below this, notes are plain shapes and only group titles can be read. */
 export const READABLE = 0.3;
+/** How far a title is above its group, in window pixels. */
+export const TITLE_RISE = 10;
 /** Above this, cards show the note itself instead of its first line in large type. */
 const FULL_TEXT = 0.62;
 
@@ -52,6 +59,13 @@ export type Group = {
 
 export type Scene = { cards: Placed[]; groups: Group[] };
 
+const around = ({ x, y }: { x: number; y: number }) => ({
+  left: x - CARD.width / 2,
+  top: y - CARD.height / 2,
+  right: x + CARD.width / 2,
+  bottom: y + CARD.height / 2,
+});
+
 export function buildScene(data: CanvasData): Scene {
   const groups = new Map<number | null, Group>();
   for (const card of data.cards) {
@@ -70,10 +84,14 @@ export function buildScene(data: CanvasData): Scene {
       groups.set(card.group, group);
     }
     group.cards.push(card);
-    group.left = Math.min(group.left, card.x - CARD.width / 2);
-    group.right = Math.max(group.right, card.x + CARD.width / 2);
-    group.top = Math.min(group.top, card.y - CARD.height / 2);
-    group.bottom = Math.max(group.bottom, card.y + CARD.height / 2);
+    const { left, top, right, bottom } = around(card);
+    group.left = Math.min(group.left, left);
+    group.right = Math.max(group.right, right);
+    group.top = Math.min(group.top, top);
+    group.bottom = Math.max(group.bottom, bottom);
+  }
+  for (const { id, x, y } of data.empty) {
+    groups.set(id, { id, title: data.titles[id] ?? "", cards: [], ...around({ x, y }) });
   }
   return {
     cards: data.cards,
@@ -104,6 +122,16 @@ export function cardAt(scene: Scene, x: number, y: number): Card | undefined {
   );
 }
 
+/** The cross that removes a group without notes. */
+const removeAt = (group: Group) => ({ x: group.right - 20, y: group.top + 20, size: 5 });
+
+export function removedAt(scene: Scene, x: number, y: number): Group | undefined {
+  return scene.groups.find((group) => {
+    const cross = removeAt(group);
+    return group.cards.length === 0 && Math.max(Math.abs(cross.x - x), Math.abs(cross.y - y)) <= 16;
+  });
+}
+
 /** The group at a point, not counting notes that are being dragged away. */
 export function groupAt(
   scene: Scene,
@@ -111,8 +139,10 @@ export function groupAt(
   y: number,
   without?: Set<number>,
 ): Group | undefined {
+  const within = ({ left, top, right, bottom }: Group) =>
+    x >= left - GAP && x <= right + GAP && y >= top - GAP && y <= bottom + GAP;
   return scene.groups.find((group) =>
-    group.cards.some(
+    group.cards.length === 0 ? within(group) : group.cards.some(
       (card) =>
         !without?.has(card.id) &&
         Math.abs(card.x - x) <= CARD.width / 2 + GAP &&
@@ -236,7 +266,35 @@ export function draw(
         if (readable) context.roundRect(x, y, w, h, 32);
         else context.rect(x, y, w, h);
       }
+      if (group.cards.length === 0) {
+        const { left, top } = group;
+        context.roundRect(left - GAP, top - GAP, CARD.width + 2 * GAP, CARD.height + 2 * GAP, 32);
+      }
       context.fill();
+    }
+    if (group.cards.length === 0) {
+      context.strokeStyle = theme.quiet;
+      context.lineWidth = 1 / scale;
+      context.setLineDash([6 / scale, 5 / scale]);
+      context.beginPath();
+      context.roundRect(group.left, group.top, CARD.width, CARD.height, 12);
+      context.stroke();
+      context.setLineDash([]);
+      if (readable) {
+        context.font = FULL.font;
+        context.fillStyle = theme.quiet;
+        context.textAlign = "center";
+        context.textBaseline = "middle";
+        context.fillText("Drag notes here", group.left + CARD.width / 2, group.top + CARD.height / 2);
+        const { x, y, size } = removeAt(group);
+        context.beginPath();
+        context.moveTo(x - size, y - size);
+        context.lineTo(x + size, y + size);
+        context.moveTo(x + size, y - size);
+        context.lineTo(x - size, y + size);
+        context.lineWidth = 1.5;
+        context.stroke();
+      }
     }
     if (moving && moving.target === group) {
       context.strokeStyle = theme.accent;
@@ -318,7 +376,7 @@ export function draw(
       across > width
         ? Math.min(Math.max(width / 2, (group.left - left) * scale + half), (group.right - left) * scale - half)
         : middle;
-    const edge = (group.top - GAP - top) * scale - 10;
+    const edge = (group.top - GAP - top) * scale - TITLE_RISE;
     let y = Math.min(Math.max(edge, 58), (group.bottom - top) * scale - 8);
     if (y < 0 || y > height + size || x + half < 0 || x - half > width) continue;
     const clashes = () =>

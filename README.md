@@ -38,6 +38,8 @@ Hold the half-filled circle and drag sideways to set how see-through the page is
 
 On the canvas, scroll to zoom and drag to move around. Click a group to go closer, or a note to open it. `0` shows everything, and `Esc` goes back to the page. Notes are grouped by what they are about, in English, Turkish or a mix of the two. A note in a group keeps its place unless you rewrite it to be about something else, or enough notes about another subject have gathered in the group to form one of their own.
 
+Double-click an empty space to start a group with a title of your own. Loose notes that clearly fit it move there, and so do new ones. A title like "Ideas" says too little, so that group learns from the notes you drag in. An empty group stays until you remove it with its cross.
+
 Click a title to rename the group, and clear it to have it named automatically again. Drag a note to another group, or to an empty space to start a new one. To move several, `Ctrl`+click them or hold `Shift` and draw a box around them. What you name and place yourself stays that way.
 
 ## Reminders

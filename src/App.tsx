@@ -207,6 +207,11 @@ export default function App() {
     [change],
   );
 
+  const addGroup = useCallback(
+    (title: string, x: number, y: number) => void change("add_group", { title, x, y }),
+    [change],
+  );
+
   const deleteNote = useCallback(
     () =>
       attempt(async () => {
@@ -388,6 +393,7 @@ export default function App() {
         <Canvas
           current={page.current.id}
           data={canvas}
+          onAdd={addGroup}
           onMove={moveNotes}
           onOpen={openFromCanvas}
           onRename={renameGroup}

@@ -5,6 +5,7 @@
 
 use crate::meaning::{self, Meaning};
 use crate::notes::COMMON_WORDS;
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
 /// Size of a note on the canvas and the space between notes. The page draws with the same numbers.
@@ -21,19 +22,39 @@ struct Limits {
     leftover: f32,
     /// A rewritten note leaves its group only when it has clearly stopped fitting.
     unlike: f32,
+    /// A note and a group that has too few notes to be sure what it is about.
+    sure: f32,
     /// A new group is put near one that is at least this much like it.
     near: f32,
 }
 
-const BY_WORDS: Limits = Limits { pair: 0.2, alike: 0.2, leftover: 0.2, unlike: 0.06, near: 0.02 };
+/// Few notes share too few words to say what a group is about, so none is ever sure.
+const BY_WORDS: Limits = Limits {
+    pair: 0.2,
+    alike: 0.2,
+    leftover: 0.2,
+    unlike: 0.06,
+    sure: f32::INFINITY,
+    near: 0.02,
+};
 /// Found by trying sample notes in English and Turkish.
 const BY_MEANING: Limits =
-    Limits { pair: 0.3, alike: 0.28, leftover: 0.2, unlike: 0.1, near: 0.05 };
+    Limits { pair: 0.3, alike: 0.28, leftover: 0.2, unlike: 0.1, sure: 0.35, near: 0.05 };
+
+/// How alike the meaning of a typed title and of a note must be for the note to go there. It is
+/// better to leave a note out than to put it in the wrong place.
+const TITLE_FITS: f32 = 0.27;
+/// The same, for a note that has a word from the title.
+const TITLE_FITS_WITH_WORD: f32 = 0.1;
+/// Title words of less than this many letters must be whole words in a note, not the start of one.
+const STEM: usize = 4;
 
 /// Only this many of a note's nearest others are looked at when clustering by meaning.
 const NEIGHBOURS: usize = 24;
 /// How well an everyday word must fit a group to be its title.
 const LABEL_FITS: f32 = 0.35;
+/// The same for a group that someone started with a note or two, whose own words say more.
+const LABEL_FITS_FEW: f32 = 0.5;
 /// Groups with more notes than this are not split.
 const LARGE_GROUP: usize = 300;
 /// Fewer notes than this stay loose.
@@ -56,6 +77,16 @@ const PASSING_WORDS: &[&str] = &[
     "send", "september", "small", "still", "sunday", "take", "tell", "thing", "things", "think",
     "thursday", "time", "today", "tomorrow", "try", "tuesday", "twice", "two", "use", "way",
     "wednesday", "week", "weeks", "well", "work", "year", "years",
+];
+
+/// Words that say nothing about the notes under a title, on top of the words above.
+const VAGUE_TITLES: &[&str] = &[
+    "do", "etc", "extra", "general", "important", "inbox", "later", "list", "lists", "misc",
+    "miscellaneous", "my", "personal", "project", "random", "someday", "stuff", "to", "todo",
+    "todos", "urgent", "x", //
+    "acil", "diğer", "fikir", "fikirler", "fikirlerim", "genel", "karışık", "kişisel", "liste",
+    "listeler", "not", "notlar", "notlarım", "önemli", "proje", "sonra", "yapılacak",
+    "yapılacaklar", "yeni",
 ];
 
 type Cell = (i32, i32);
@@ -81,6 +112,17 @@ pub struct Item {
     pub by_hand: bool,
     /// Someone named the note's group, so the group stays whole.
     pub in_named_group: bool,
+}
+
+/// A group whose title someone typed. It may have no notes yet.
+pub struct Named {
+    pub group: i64,
+    pub title: String,
+    /// None until the title has been read.
+    pub meaning: Option<Meaning>,
+    /// Where the group is when it has no notes.
+    pub x: f64,
+    pub y: f64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -348,14 +390,80 @@ fn strays_in(notes: &[usize], about: &[About]) -> Vec<usize> {
     notes.iter().copied().filter(|note| !main.contains(note)).collect()
 }
 
-/// The topic most like a note, if it is like it enough.
-fn best_topic(topics: &HashMap<i64, Topic>, note: About, enough: f32) -> Option<i64> {
+type Fit = (f32, i64);
+
+fn better(a: &Fit, b: &Fit) -> Ordering {
+    a.0.total_cmp(&b.0).then_with(|| b.1.cmp(&a.1))
+}
+
+/// The topic most like a note, if it is like it enough. With only a few notes in a group, one odd
+/// note could draw in many others, so those need to be more alike.
+fn best_topic(
+    topics: &HashMap<i64, Topic>,
+    note: About,
+    enough: f32,
+    enough_for_few: f32,
+) -> Option<Fit> {
     topics
         .iter()
-        .map(|(group, topic)| (topic.like(note), *group))
-        .filter(|(alike, _)| *alike >= enough)
-        .max_by(|a, b| a.0.total_cmp(&b.0).then_with(|| b.1.cmp(&a.1)))
-        .map(|(_, group)| group)
+        .map(|(group, topic)| (topic.like(note), *group, topic.notes))
+        .filter(|(alike, _, notes)| {
+            *alike >= if *notes < SMALLEST_GROUP as f32 { enough_for_few } else { enough }
+        })
+        .map(|(alike, group, _)| (alike, group))
+        .max_by(better)
+}
+
+/// A typed title that says something about the notes that belong under it.
+struct Title<'a> {
+    group: i64,
+    words: Vec<String>,
+    meaning: Option<&'a [f32]>,
+}
+
+impl<'a> Title<'a> {
+    /// None for a title such as "Ideas". What belongs there can only be learned from its notes.
+    fn new(named: &'a Named) -> Option<Title<'a>> {
+        let words: Vec<String> = lowercase_words(&named.title)
+            .filter(|word| word.chars().any(char::is_alphabetic))
+            .filter(|word| {
+                [COMMON_WORDS, PASSING_WORDS, VAGUE_TITLES]
+                    .iter()
+                    .all(|list| !list.contains(&word.as_str()))
+            })
+            .collect();
+        let meaning = named.meaning.as_deref();
+        (!words.is_empty()).then_some(Title { group: named.group, words, meaning })
+    }
+
+    /// How well a note fits, if it clearly does. `words` are those of the note.
+    fn fits(&self, note: About, words: &[String]) -> Option<f32> {
+        let says = |title: &String| {
+            let stem = singular(title);
+            let long = stem.chars().count() >= STEM;
+            words.iter().any(|word| word == title || long && word.starts_with(stem))
+        };
+        match (self.meaning, note.meaning) {
+            (Some(title), Some(note)) => {
+                let alike = meaning::alike(title, note);
+                let has_word = self.words.iter().any(says);
+                let enough = if has_word { TITLE_FITS_WITH_WORD } else { TITLE_FITS };
+                (alike >= enough).then_some(alike)
+            }
+            _ => self.words.iter().all(says).then_some(1.0),
+        }
+    }
+}
+
+/// Without the plural ending, so that "faturalar" finds "faturası" and "recipes" finds "recipe".
+fn singular(word: &str) -> &str {
+    ["ler", "lar", "s"].iter().find_map(|ending| word.strip_suffix(ending)).unwrap_or(word)
+}
+
+fn lowercase_words(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.split(|character: char| !character.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
 }
 
 fn step() -> (f64, f64) {
@@ -460,7 +568,8 @@ fn title(topic: &Topic, members: &[usize], about: &[About], spelling: &[String])
         let (english, turkish, fits) = meaning::label(&meaning::unit(topic.meaning.clone()));
         let in_turkish = members.iter().filter(|note| about[**note].turkish).count();
         let label = if in_turkish * 2 > members.len() { turkish } else { english };
-        if fits >= LABEL_FITS || names.is_empty() {
+        let enough = if members.len() < SMALLEST_GROUP { LABEL_FITS_FEW } else { LABEL_FITS };
+        if fits >= enough || names.is_empty() {
             names.retain(|name| !label_says(english, name) && !label_says(turkish, name));
             names.truncate(1);
             names.insert(0, label);
@@ -499,7 +608,7 @@ pub fn places_near(
 }
 
 /// By meaning, a note whose meaning is not known yet waits among the loose notes.
-pub fn arrange(items: &[Item], by_meaning: bool) -> Arrangement {
+pub fn arrange(items: &[Item], named: &[Named], by_meaning: bool) -> Arrangement {
     let limits = if by_meaning { BY_MEANING } else { BY_WORDS };
     let (weights, spelling) = weigh(items);
     let about: Vec<About> = items
@@ -511,6 +620,17 @@ pub fn arrange(items: &[Item], by_meaning: bool) -> Arrangement {
             turkish: is_turkish(&item.content),
         })
         .collect();
+    let titles: Vec<Title> = named.iter().filter_map(Title::new).collect();
+    let titled = |note: usize| -> Option<Fit> {
+        if titles.is_empty() {
+            return None;
+        }
+        let words: Vec<String> = lowercase_words(&items[note].content).collect();
+        titles
+            .iter()
+            .filter_map(|title| Some((title.fits(about[note], &words)?, title.group)))
+            .max_by(better)
+    };
     let mut topics: HashMap<i64, Topic> = HashMap::new();
     let mut members: HashMap<Option<i64>, Vec<usize>> = HashMap::new();
     for (note, item) in items.iter().enumerate() {
@@ -527,7 +647,9 @@ pub fn arrange(items: &[Item], by_meaning: bool) -> Arrangement {
                 members.entry(group).or_default().push(note);
             }
             Some(Place { group: Some(group), .. })
-                if !item.changed || topics[&group].like_others(about[note]) >= limits.unlike =>
+                if !item.changed
+                    || topics[&group].like_others(about[note]) >= limits.unlike
+                    || titled(note).is_some_and(|(_, best)| best == group) =>
             {
                 members.entry(Some(group)).or_default().push(note);
             }
@@ -547,9 +669,13 @@ pub fn arrange(items: &[Item], by_meaning: bool) -> Arrangement {
     let mut joining: Vec<(usize, Option<i64>)> = Vec::new();
     let mut loose: Vec<usize> = Vec::new();
     for note in open {
-        match best_topic(&topics, about[note], limits.alike) {
-            _ if by_meaning && about[note].meaning.is_none() => joining.push((note, None)),
-            Some(group) => joining.push((note, Some(group))),
+        if by_meaning && about[note].meaning.is_none() {
+            joining.push((note, None));
+            continue;
+        }
+        let like_notes = best_topic(&topics, about[note], limits.alike, limits.sure);
+        match like_notes.into_iter().chain(titled(note)).max_by(better) {
+            Some((_, group)) => joining.push((note, Some(group))),
             None => loose.push(note),
         }
     }
@@ -563,6 +689,7 @@ pub fn arrange(items: &[Item], by_meaning: bool) -> Arrangement {
     let mut next_group = items
         .iter()
         .filter_map(|item| item.place?.group)
+        .chain(named.iter().map(|named| named.group))
         .max()
         .unwrap_or(0);
     let mut new_groups: Vec<(i64, usize)> = Vec::new();
@@ -578,7 +705,10 @@ pub fn arrange(items: &[Item], by_meaning: bool) -> Arrangement {
     let leftover: Vec<(usize, Option<i64>)> = loose
         .into_iter()
         .filter(|note| !grouped.contains(note))
-        .map(|note| (note, best_topic(&topics, about[note], limits.leftover)))
+        .map(|note| {
+            let nearest = best_topic(&topics, about[note], limits.leftover, limits.sure);
+            (note, nearest.map(|(_, group)| group))
+        })
         .collect();
     for (note, group) in leftover {
         if let Some(group) = group {
@@ -647,6 +777,17 @@ pub fn arrange(items: &[Item], by_meaning: bool) -> Arrangement {
         }
     }
 
+    // A title without notes keeps its place free for the first one.
+    let held: HashMap<i64, Cell> = named
+        .iter()
+        .filter(|named| !cells.contains_key(&Some(named.group)))
+        .map(|named| (named.group, cell_at(named.x, named.y)))
+        .collect();
+    for (group, cell) in &held {
+        grid.taken.insert(*cell, Some(*group));
+        cells.insert(Some(*group), vec![*cell]);
+    }
+
     // New groups start near the group they resemble most, on the side towards the middle, so that
     // the canvas grows evenly.
     let mut centres: HashMap<Option<i64>, Cell> =
@@ -688,6 +829,9 @@ pub fn arrange(items: &[Item], by_meaning: bool) -> Arrangement {
     // Loose notes go last, so they never take the space a group needs.
     waiting.sort_by_key(|(group, _)| group.unwrap_or(i64::MAX));
     for (group, notes) in waiting {
+        if let Some(cell) = group.and_then(|group| held.get(&group)) {
+            grid.taken.remove(cell);
+        }
         let centre = centres
             .get(&group)
             .copied()
@@ -753,7 +897,7 @@ mod tests {
 
     fn sample() -> Vec<Item> {
         let mut notes = items(&[&GARDEN[..], &TRIP[..], &["Call the dentist"]].concat());
-        let arrangement = arrange(&notes, false);
+        let arrangement = arrange(&notes, &[], false);
         apply(&mut notes, &arrangement);
         notes
     }
@@ -772,7 +916,7 @@ mod tests {
     #[test]
     fn names_groups_after_their_words() {
         let notes = sample();
-        let titles = arrange(&notes, false).titles;
+        let titles = arrange(&notes, &[], false).titles;
         assert!(titles[&group(&notes, 0).unwrap()].to_lowercase().contains("garden"));
         assert!(titles[&group(&notes, 4).unwrap()].contains("Lisbon"));
     }
@@ -789,18 +933,18 @@ mod tests {
             by_hand: false,
             in_named_group: false,
         });
-        let arrangement = arrange(&notes, false);
+        let arrangement = arrange(&notes, &[], false);
         assert_eq!(arrangement.placed.len(), 1);
         assert_eq!(arrangement.placed[0].0, 99);
         assert_eq!(arrangement.placed[0].1.group, group(&notes, 0));
         apply(&mut notes, &arrangement);
-        assert!(arrange(&notes, false).placed.is_empty());
+        assert!(arrange(&notes, &[], false).placed.is_empty());
     }
 
     #[test]
     fn loose_notes_form_a_group_once_there_are_enough() {
         let mut notes = items(&["Dentist appointment Tuesday", "Ask the dentist about price"]);
-        let arrangement = arrange(&notes, false);
+        let arrangement = arrange(&notes, &[], false);
         apply(&mut notes, &arrangement);
         assert_eq!(group(&notes, 0), None);
         notes.push(Item {
@@ -812,7 +956,7 @@ mod tests {
             by_hand: false,
             in_named_group: false,
         });
-        let arrangement = arrange(&notes, false);
+        let arrangement = arrange(&notes, &[], false);
         apply(&mut notes, &arrangement);
         assert!(group(&notes, 0).is_some());
         assert!((1..3).all(|index| group(&notes, index) == group(&notes, 0)));
@@ -823,9 +967,9 @@ mod tests {
         let mut notes = sample();
         notes[0].content.push_str(" on Friday");
         notes[0].changed = true;
-        assert!(arrange(&notes, false).placed.is_empty());
+        assert!(arrange(&notes, &[], false).placed.is_empty());
         notes[0].content = "Lisbon flights on Friday".into();
-        let arrangement = arrange(&notes, false);
+        let arrangement = arrange(&notes, &[], false);
         assert_eq!(arrangement.placed.len(), 1);
         assert_eq!(arrangement.placed[0].1.group, group(&notes, 4));
     }
@@ -846,7 +990,7 @@ mod tests {
         let mut written = Vec::new();
         for some in notes.chunks(at_a_time) {
             written.extend_from_slice(some);
-            let arrangement = arrange(&written, true);
+            let arrangement = arrange(&written, &[], true);
             apply(&mut written, &arrangement);
         }
         written
@@ -879,10 +1023,83 @@ mod tests {
         notes[3].by_hand = true;
         notes[6].place = None;
         notes[6].by_hand = false;
-        let arrangement = arrange(&notes, true);
+        let arrangement = arrange(&notes, &[], true);
         assert!(arrangement.placed.iter().all(|(id, _)| *id != 4));
         notes.iter_mut().for_each(|note| note.in_named_group = note.place.is_some());
-        assert!(arrange(&notes, true).placed.iter().all(|(id, _)| *id == 7));
+        assert!(arrange(&notes, &[], true).placed.iter().all(|(id, _)| *id == 7));
+    }
+
+    fn named(group: i64, title: &str, subjects: &[usize]) -> Named {
+        let meaning = about(&[subjects])[0].meaning.clone();
+        Named { group, title: title.into(), meaning, x: 2640.0, y: 0.0 }
+    }
+
+    #[test]
+    fn a_title_takes_the_loose_notes_that_clearly_fit() {
+        // The second note is a little like the title, and the third is about something else.
+        let mut notes = about(&[&[0, 1], &[0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16], &[20]]);
+        let first = arrange(&notes, &[], true);
+        apply(&mut notes, &first);
+        let arrangement = arrange(&notes, &[named(7, "Lisbon", &[0])], true);
+        let joined = Place { group: Some(7), x: 2640.0, y: 0.0 };
+        assert_eq!(arrangement.placed, [(1, joined)]);
+        // A word from the title makes up for some of the likeness.
+        notes[1].content = "Lisbon'da otel".into();
+        assert_eq!(arrange(&notes, &[named(7, "Lisbon", &[0])], true).placed.len(), 2);
+    }
+
+    #[test]
+    fn a_title_leaves_other_groups_alone() {
+        let mut notes = arrive(&about(&[&[0], &[0], &[0], &[20]]), 4);
+        let before: Vec<_> = notes.iter().map(|note| note.place).collect();
+        let titles = [named(7, "Lisbon", &[0])];
+        let arrangement = arrange(&notes, &titles, true);
+        assert!(arrangement.placed.is_empty());
+        apply(&mut notes, &arrangement);
+        assert!(notes.iter().zip(before).all(|(note, before)| note.place == before));
+        // New groups don't get its number or its place.
+        notes.extend(about(&[&[30], &[30], &[30]]));
+        notes.iter_mut().enumerate().for_each(|(index, note)| note.id = index as i64 + 1);
+        let arrangement = arrange(&notes, &titles, true);
+        assert_eq!(arrangement.placed.len(), 3);
+        assert!(arrangement.placed.iter().all(|(_, place)| {
+            place.group > Some(7) && (place.x, place.y) != (2640.0, 0.0)
+        }));
+    }
+
+    #[test]
+    fn a_vague_title_learns_from_its_notes() {
+        let notes = about(&[&[0], &[0, 1], &[20], &[21]]);
+        for title in ["Ideas", "Önemli", "To do", "2027", "My stuff"] {
+            let arrangement = arrange(&notes, &[named(7, title, &[0])], true);
+            assert!(arrangement.placed.iter().all(|(_, place)| place.group.is_none()), "{title}");
+        }
+        let mut notes = notes;
+        notes[0].place = Some(Place { group: Some(7), x: 0.0, y: 0.0 });
+        (notes[0].by_hand, notes[0].in_named_group) = (true, true);
+        let arrangement = arrange(&notes, &[named(7, "Ideas", &[50])], true);
+        let groups: Vec<_> = arrangement.placed.iter().map(|(id, place)| (*id, place.group)).collect();
+        assert_eq!(groups[0], (2, Some(7)));
+        assert!(groups[1..].iter().all(|(_, group)| group.is_none()));
+    }
+
+    #[test]
+    fn a_title_works_by_words_until_it_has_been_read() {
+        let notes = items(&["Lisbon trip hotel", "Lizbon'da otel", "Trip to Rome", "Filmler"]);
+        let titles = |title: &str| {
+            let mut named = named(7, title, &[0]);
+            named.meaning = None;
+            let arrangement = arrange(&notes, &[named], false);
+            let joined = arrangement.placed.iter().filter(|(_, place)| place.group == Some(7));
+            let mut joined: Vec<i64> = joined.map(|(id, _)| *id).collect();
+            joined.sort_unstable();
+            joined
+        };
+        assert_eq!(titles("Lisbon trip"), [1]);
+        assert_eq!(titles("Lizbon"), [2]);
+        assert_eq!(titles("Film"), [4]);
+        assert_eq!(titles("Hotels"), [1]);
+        assert!(titles("Football").is_empty());
     }
 
     #[test]
@@ -903,7 +1120,7 @@ mod tests {
             .map(|index| format!("{} idea{} detail{}", topics[index % 5], index % 7, index))
             .collect();
         let mut notes = items(&contents.iter().map(String::as_str).collect::<Vec<_>>());
-        let arrangement = arrange(&notes, false);
+        let arrangement = arrange(&notes, &[], false);
         apply(&mut notes, &arrangement);
         let cells: HashSet<Cell> = notes
             .iter()
@@ -940,14 +1157,14 @@ mod tests {
             .collect();
         let mut notes = items(&contents.iter().map(String::as_str).collect::<Vec<_>>());
         let start = std::time::Instant::now();
-        let arrangement = arrange(&notes, false);
+        let arrangement = arrange(&notes, &[], false);
         println!("first time: {:?}, {} groups", start.elapsed(), arrangement.titles.len());
         apply(&mut notes, &arrangement);
         let loose = notes.iter().filter(|item| item.place.unwrap().group.is_none()).count();
         println!("{loose} loose");
         notes.extend(items(&[&contents[0]]));
         let start = std::time::Instant::now();
-        arrange(&notes, false);
+        arrange(&notes, &[], false);
         println!("one new note: {:?}", start.elapsed());
 
         let topics: Vec<Vec<f32>> = (0..150)
@@ -960,12 +1177,112 @@ mod tests {
             note.place = None;
         }
         let start = std::time::Instant::now();
-        let arrangement = arrange(&notes, true);
+        let arrangement = arrange(&notes, &[], true);
         println!("by meaning: {:?}, {} groups", start.elapsed(), arrangement.titles.len());
         apply(&mut notes, &arrangement);
         notes[0].place = None;
         let start = std::time::Instant::now();
-        arrange(&notes, true);
+        arrange(&notes, &[], true);
         println!("one new note by meaning: {:?}", start.elapsed());
+    }
+
+    /// Sample notes in English and Turkish as (subject, note). A subject of "-" has just the one.
+    fn samples() -> Vec<(&'static str, &'static str)> {
+        let lines = include_str!("../meaning/samples.txt").lines();
+        lines.map(|line| line.split_once('|').expect("subject|note")).collect()
+    }
+
+    fn read_samples(model: &mut meaning::Model) -> Vec<Item> {
+        let mut notes = items(&samples().iter().map(|(_, note)| *note).collect::<Vec<_>>());
+        for note in &mut notes {
+            note.meaning = Some(model.meaning(&note.content).unwrap());
+        }
+        notes
+    }
+
+    /// How many pairs of notes are rightly together, wrongly together and wrongly apart.
+    fn compare_pairs(notes: &[Item]) -> (f32, f32, f32) {
+        let subject = |note: &Item| samples()[note.id as usize - 1].0;
+        let (mut right, mut wrong, mut missed) = (0.0, 0.0, 0.0);
+        for (index, a) in notes.iter().enumerate() {
+            for b in &notes[..index] {
+                let same = subject(a) == subject(b) && subject(a) != "-";
+                let group = a.place.unwrap().group;
+                match (same, group.is_some() && group == b.place.unwrap().group) {
+                    (true, true) => right += 1.0,
+                    (false, true) => wrong += 1.0,
+                    (true, false) => missed += 1.0,
+                    _ => {}
+                }
+            }
+        }
+        (right, wrong, missed)
+    }
+
+    /// The numbers below are a little under what this version reaches, so that a change that makes
+    /// grouping worse is noticed.
+    #[test]
+    #[ignore = "needs the model"]
+    fn sample_notes_are_grouped_by_subject() {
+        let mut notes = read_samples(&mut meaning::tests::model());
+        let mut seed = 5u64;
+        let (mut total, runs) = (0.0, 12);
+        for run in 0..runs {
+            // Written in another order every time, and up to four between two arrangements.
+            for last in (1..notes.len()).rev() {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                notes.swap(last, (seed >> 33) as usize % (last + 1));
+            }
+            let (right, wrong, missed) = compare_pairs(&arrive(&notes, 1 + run % 4));
+            let score = 2.0 * right / (2.0 * right + wrong + missed);
+            println!("{right} right, {wrong} wrong, {missed} missed: {score:.2}");
+            assert!(score > 0.72);
+            total += score;
+        }
+        println!("average {:.2}", total / runs as f32);
+        assert!(total / runs as f32 > 0.8);
+    }
+
+    #[test]
+    #[ignore = "needs the model"]
+    fn titles_take_the_sample_notes_about_them() {
+        let mut model = meaning::tests::model();
+        let notes = read_samples(&mut model);
+        let titles = [
+            ("garden", ["Garden", "Bahçe"]),
+            ("lisbon", ["Lisbon trip", "Lizbon"]),
+            ("baking", ["Baking", "Recipes"]),
+            ("guitar", ["Guitar", "Müzik"]),
+            ("space", ["Space", "Uzay"]),
+            ("health", ["Health", "Sağlık"]),
+            ("money", ["Bills", "Faturalar"]),
+            ("film", ["Films to watch", "Filmler"]),
+            ("-", ["Football", "Ideas"]),
+            ("-", ["Japonca", "Önemli"]),
+        ];
+        let (mut right, mut wrong, mut all) = (0, 0, 0);
+        for (subject, title) in titles.iter().flat_map(|(subject, two)| two.map(|title| (subject, title))) {
+            let named = Named { meaning: Some(model.meaning_of_title(title).unwrap()), ..named(9, title, &[]) };
+            // Only the title decides here, without what the group learns from its notes.
+            let title_only = Title::new(&named);
+            let taken: Vec<_> = notes
+                .iter()
+                .zip(samples())
+                .filter(|(note, _)| {
+                    let words: Vec<String> = lowercase_words(&note.content).collect();
+                    let nothing = Words::new();
+                    let about = About { words: &nothing, meaning: note.meaning.as_deref(), turkish: false };
+                    title_only.as_ref().is_some_and(|title| title.fits(about, &words).is_some())
+                })
+                .map(|(_, sample)| sample)
+                .collect();
+            let fitting = taken.iter().filter(|(about, _)| about == subject && *subject != "-").count();
+            println!("{title}: {fitting} right, wrong: {:?}", taken.iter().filter(|(about, _)| about != subject || *subject == "-").collect::<Vec<_>>());
+            right += fitting;
+            wrong += taken.len() - fitting;
+            all += samples().iter().filter(|(about, _)| about == subject && *subject != "-").count();
+        }
+        println!("{right} of {all} right, {wrong} wrong");
+        assert!(right * 10 > all * 5 && wrong * 10 < right);
     }
 }

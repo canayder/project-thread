@@ -82,7 +82,10 @@ impl Worker {
             action(connection)?;
             arrange(connection, Reason::ByHand).map(|_| ())
         })
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+        // A new title has to be read before notes can be compared with it.
+        self.wake(false);
+        Ok(())
     }
 
     fn with<T>(&self, action: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Fallible<T> {
@@ -96,20 +99,40 @@ impl Worker {
         while let Some((note, modified_at)) =
             self.with(|connection| notes::without_meaning(connection, 1))?.pop()
         {
-            if self.model.lock().map_err(|error| error.to_string())?.is_none() {
-                // Loaded before taking the lock, so that matching doesn't wait for it.
-                let model = Model::load(&files.model, &files.library)?;
-                *self.model.lock().map_err(|error| error.to_string())? = Some(model);
-            }
-            let meaning = match self.model.lock().map_err(|error| error.to_string())?.as_mut() {
-                Some(model) => model.meaning(&notes::about(&note.content, &pages))?,
-                None => continue,
-            };
+            let text = notes::about(&note.content, &pages);
+            let meaning = self.with_model(files, |model| model.meaning(&text))?;
             self.with(|connection| {
                 notes::save_meaning(connection, note.id, &modified_at, &meaning)
             })?;
         }
         Ok(())
+    }
+
+    /// Works out the meaning of titles that someone typed. Returns whether there were any.
+    fn read_titles(&self, files: &Files) -> Fallible<bool> {
+        let titles = self.with(notes::titles_without_meaning)?;
+        for (group, title) in &titles {
+            let meaning = self.with_model(files, |model| model.meaning_of_title(title))?;
+            self.with(|connection| {
+                notes::save_title_meaning(connection, *group, title, &meaning)
+            })?;
+        }
+        Ok(!titles.is_empty())
+    }
+
+    fn with_model<T>(
+        &self,
+        files: &Files,
+        action: impl FnOnce(&mut Model) -> Fallible<T>,
+    ) -> Fallible<T> {
+        if !self.loaded() {
+            // Loaded before taking the lock, so that matching doesn't wait for it.
+            let model = Model::load(&files.model, &files.library)?;
+            *self.model.lock().map_err(|error| error.to_string())? = Some(model);
+        }
+        // Only the worker's own thread takes the model out of memory.
+        let mut model = self.model.lock().map_err(|error| error.to_string())?;
+        action(model.as_mut().ok_or("the model is not loaded")?)
     }
 
     fn unload(&self) {
@@ -128,7 +151,7 @@ fn arrange(connection: &Connection, reason: Reason) -> rusqlite::Result<bool> {
     let Some(waiting) = notes::to_arrange(connection, reason)? else {
         return Ok(false);
     };
-    let arrangement = arrange::arrange(&waiting.items, waiting.by_meaning);
+    let arrangement = arrange::arrange(&waiting.items, &waiting.named, waiting.by_meaning);
     notes::save_arrangement(connection, &arrangement, &waiting)?;
     Ok(true)
 }
@@ -213,6 +236,7 @@ fn work(app: &AppHandle, wakes: &Receiver<()>, files: &Files) {
     // Without a working model, notes stay grouped by their words.
     let mut works = true;
     let mut first = true;
+    let mut new_titles = false;
     loop {
         let woken = if worker.loaded() {
             wakes.recv_timeout(IDLE)
@@ -238,8 +262,11 @@ fn work(app: &AppHandle, wakes: &Receiver<()>, files: &Files) {
         }
         let mut all_read = false;
         if works && model_files::ready(&files.model) {
-            match worker.read_notes(files) {
-                Ok(()) => all_read = true,
+            match worker.read_notes(files).and_then(|()| worker.read_titles(files)) {
+                Ok(found) => {
+                    all_read = true;
+                    new_titles |= found;
+                }
                 Err(error) => {
                     eprintln!("Could not read notes by meaning: {error}");
                     works = false;
@@ -252,10 +279,15 @@ fn work(app: &AppHandle, wakes: &Receiver<()>, files: &Files) {
             if worker.writing.load(Ordering::Relaxed) && !afresh {
                 return Ok(false);
             }
-            arrange(connection, if afresh { Reason::Afresh } else { Reason::Changes })
+            arrange(connection, match (afresh, new_titles) {
+                (true, _) => Reason::Afresh,
+                (_, true) => Reason::ByHand,
+                _ => Reason::Changes,
+            })
         });
         match arranged {
             Ok(true) => {
+                new_titles = false;
                 let _ = app.emit("arranged", ());
             }
             Ok(false) => {}

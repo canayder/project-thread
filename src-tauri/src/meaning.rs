@@ -10,6 +10,7 @@ use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 use std::error::Error;
 use std::fs;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -24,10 +25,11 @@ const START: i64 = 2;
 const END: i64 = 1;
 
 /// Made from the text files beside it by the ignored test `make_built_in`: the average meaning of
-/// everyday notes in each language, then the meaning of each label.
+/// everyday notes in each language, that of a few words in each, then the meaning of each label.
 static BUILT_IN: &[u8] = include_bytes!("../meaning/built-in.bin");
 const LABELS: &str = include_str!("../meaning/labels.txt");
-const LANGUAGES: usize = 2;
+const NOTES: Range<usize> = 0..2;
+const TITLES: Range<usize> = 2..4;
 
 type Fallible<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -70,11 +72,11 @@ fn built_in() -> &'static [Vec<f32>] {
     ROWS.get_or_init(|| BUILT_IN.chunks_exact(SIZE * 4).map(from_bytes).collect())
 }
 
-/// Takes away what all notes in a language have in common. What is left is what a note is about,
-/// so an English and a Turkish note on one subject come out alike.
-fn centre(raw: Vec<f32>) -> Meaning {
+/// Takes away what all notes in a language have in common, or all titles. What is left is what a
+/// text is about, so an English and a Turkish note on one subject come out alike.
+fn centre(raw: Vec<f32>, averages: Range<usize>) -> Meaning {
     let raw = unit(raw);
-    let average = built_in()[..LANGUAGES]
+    let average = built_in()[averages]
         .iter()
         .max_by(|a, b| {
             let near = |average: &[f32]| alike(&raw, average) / alike(average, average).sqrt();
@@ -88,7 +90,7 @@ fn centre(raw: Vec<f32>) -> Meaning {
 pub fn label(meaning: &[f32]) -> (&'static str, &'static str, f32) {
     let (names, alike) = LABELS
         .lines()
-        .zip(&built_in()[LANGUAGES..])
+        .zip(&built_in()[TITLES.end..])
         .map(|(names, label)| (names, alike(label, meaning)))
         .max_by(|a, b| a.1.total_cmp(&b.1))
         .expect("there are labels");
@@ -122,7 +124,18 @@ impl Model {
     }
 
     pub fn meaning(&mut self, text: &str) -> Fallible<Meaning> {
-        Ok(centre(self.raw(text)?))
+        Ok(centre(self.raw(text)?, NOTES))
+    }
+
+    /// The meaning of a word or two, which can be compared with that of notes.
+    pub fn meaning_of_title(&mut self, title: &str) -> Fallible<Meaning> {
+        Ok(centre(self.raw_title(title)?, TITLES))
+    }
+
+    /// A Turkish word alone tells the model little. In a phrase, "notes about ...", sample notes
+    /// matched titles in both languages better than with an English phrase or none.
+    fn raw_title(&mut self, title: &str) -> Fallible<Vec<f32>> {
+        self.raw(&format!("{} hakkında notlar", title.trim()))
     }
 
     fn raw(&mut self, text: &str) -> Fallible<Vec<f32>> {
@@ -305,7 +318,7 @@ fn for_each_field<'a>(mut data: &'a [u8], mut each: impl FnMut(u64, Value<'a>) -
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     /// The real model, for the tests that need it. Point PROJECT_THREAD_MODEL at its folder and
@@ -317,7 +330,7 @@ mod tests {
 
     #[test]
     fn built_in_meanings_match_the_labels() {
-        assert_eq!(BUILT_IN.len(), (LANGUAGES + LABELS.lines().count()) * SIZE * 4);
+        assert_eq!(BUILT_IN.len(), (TITLES.end + LABELS.lines().count()) * SIZE * 4);
         assert!(LABELS.lines().all(|line| line.split('|').count() == 2));
     }
 
@@ -347,6 +360,28 @@ mod tests {
         assert_eq!(label(&meaning("Tomato seedlings, compost and a new spade")).0, "Garden");
     }
 
+    #[test]
+    #[ignore = "needs the model"]
+    fn a_title_is_like_the_notes_about_it() {
+        let mut model = model();
+        let notes = [
+            "Day trip from Lisbon to Sintra, go early",
+            "Lizbon oteli",
+            "Sourdough recipe: 500g flour, 350g water",
+            "Mercimek çorbası",
+            "just a test",
+            "space",
+        ]
+        .map(|note| model.meaning(note).unwrap());
+        for (title, its) in [("Lisbon trip", 0..2), ("Recipes", 2..4), ("Tests", 4..5), ("Uzay", 5..6)] {
+            let title = model.meaning_of_title(title).unwrap();
+            for (index, note) in notes.iter().enumerate() {
+                let fits = alike(&title, note);
+                assert!(if its.contains(&index) { fits > 0.25 } else { fits < 0.15 }, "{its:?} {index} {fits}");
+            }
+        }
+    }
+
     /// Run again after changing one of the text files in `meaning` or the model.
     #[test]
     #[ignore = "writes meaning/built-in.bin"]
@@ -356,12 +391,16 @@ mod tests {
         let everyday = [
             include_str!("../meaning/everyday-en.txt"),
             include_str!("../meaning/everyday-tr.txt"),
+            include_str!("../meaning/short-en.txt"),
+            include_str!("../meaning/short-tr.txt"),
         ];
-        for notes in everyday {
-            let count = notes.lines().count() as f32;
+        for (index, texts) in everyday.into_iter().enumerate() {
+            let count = texts.lines().count() as f32;
             let mut average = vec![0.0; SIZE];
-            for note in notes.lines() {
-                let raw = unit(model.raw(note).unwrap());
+            for text in texts.lines() {
+                let titles = TITLES.contains(&index);
+                let raw = if titles { model.raw_title(text) } else { model.raw(text) };
+                let raw = unit(raw.unwrap());
                 average.iter_mut().zip(raw).for_each(|(sum, number)| *sum += number / count);
             }
             rows.push(average);
@@ -369,7 +408,7 @@ mod tests {
         // Labels are in English, the first language.
         for line in LABELS.lines() {
             let raw = unit(model.raw(line.split('|').next().unwrap()).unwrap());
-            rows.push(unit(raw.iter().zip(&rows[0]).map(|(number, common)| number - common).collect()));
+            rows.push(unit(raw.iter().zip(&rows[NOTES.start]).map(|(number, common)| number - common).collect()));
         }
         let bytes: Vec<u8> = rows.iter().flat_map(|row| to_bytes(row)).collect();
         fs::write("meaning/built-in.bin", bytes).unwrap();

@@ -1,4 +1,4 @@
-use crate::arrange::{self, Arrangement, Item, Place};
+use crate::arrange::{self, Arrangement, Item, Named, Place};
 use crate::meaning::{self, Meaning};
 use crate::links::{self, Outcome, Page, Pages};
 use crate::{model_files, phrases};
@@ -165,6 +165,20 @@ pub fn initialize(connection: &Connection) -> rusqlite::Result<()> {
              -- Groups could not split before, so all of them are looked at once more.
              UPDATE places SET seen_at = '';
              PRAGMA user_version = 7;
+             COMMIT;",
+        )?;
+    }
+    if version < 8 {
+        connection.execute_batch(
+            "BEGIN;
+             -- Where a group with a typed name is while it has no notes, and what its name means.
+             -- read_title is the name that the meaning belongs to.
+             ALTER TABLE groups ADD COLUMN x REAL;
+             ALTER TABLE groups ADD COLUMN y REAL;
+             ALTER TABLE groups ADD COLUMN meaning BLOB;
+             ALTER TABLE groups ADD COLUMN read_title TEXT;
+             UPDATE groups SET (x, y) = (SELECT x, y FROM places WHERE group_id = groups.id);
+             PRAGMA user_version = 8;
              COMMIT;",
         )?;
     }
@@ -474,10 +488,33 @@ pub fn save_meaning(
     Ok(())
 }
 
+/// Names that someone typed and whose meaning is unknown, each with its group.
+pub fn titles_without_meaning(connection: &Connection) -> rusqlite::Result<Vec<(i64, String)>> {
+    connection
+        .prepare_cached("SELECT id, title FROM groups WHERE by_hand AND read_title IS NOT title")?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect()
+}
+
+pub fn save_title_meaning(
+    connection: &Connection,
+    group: i64,
+    title: &str,
+    meaning: &[f32],
+) -> rusqlite::Result<()> {
+    // If the name was changed meanwhile, it is read again.
+    connection.execute(
+        "UPDATE groups SET meaning = ?2, read_title = ?3 WHERE id = ?1",
+        params![group, meaning::to_bytes(meaning), title],
+    )?;
+    Ok(())
+}
+
 /// Forgets meanings that came from another model, which can't be compared with new ones.
 pub fn use_model(connection: &Connection) -> rusqlite::Result<()> {
     if setting(connection, "model")?.as_deref() != Some(model_files::VERSION) {
         connection.execute("DELETE FROM meanings", [])?;
+        connection.execute("UPDATE groups SET read_title = NULL", [])?;
         set_setting(connection, "model", model_files::VERSION)?;
     }
     Ok(())
@@ -500,6 +537,7 @@ pub enum Reason {
 
 pub struct ToArrange {
     pub items: Vec<Item>,
+    pub named: Vec<Named>,
     pub by_meaning: bool,
     /// The modified_at of each note that will be up to date once this is arranged.
     seen: HashMap<i64, String>,
@@ -563,7 +601,22 @@ pub fn to_arrange(
             Ok(Item { id, content, place, changed, meaning, by_hand, in_named_group })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(Some(ToArrange { items, by_meaning, seen }))
+    let named = connection
+        .prepare(
+            "SELECT id, title, x, y, CASE WHEN ?1 AND read_title = title THEN meaning END
+             FROM groups WHERE by_hand AND x IS NOT NULL ORDER BY id",
+        )?
+        .query_map([by_meaning], |row| {
+            Ok(Named {
+                group: row.get(0)?,
+                title: row.get(1)?,
+                x: row.get(2)?,
+                y: row.get(3)?,
+                meaning: row.get_ref(4)?.as_blob_or_null()?.map(meaning::from_bytes),
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(Some(ToArrange { items, named, by_meaning, seen }))
 }
 
 pub fn save_arrangement(
@@ -586,11 +639,13 @@ pub fn save_arrangement(
         for (id, modified_at) in &arranged.seen {
             mark.execute(params![id, modified_at])?;
         }
-        // A name someone typed is kept for as long as the group has notes, or deleted ones that can
-        // still come back.
+        // A group with a name someone typed stays, even without notes. It keeps the place of its
+        // oldest note for when that happens.
+        change.execute("DELETE FROM groups WHERE NOT by_hand", [])?;
         change.execute(
-            "DELETE FROM groups WHERE NOT by_hand OR id NOT IN
-                 (SELECT group_id FROM places WHERE group_id IS NOT NULL)",
+            "UPDATE groups SET (x, y) = (p.x, p.y)
+             FROM (SELECT group_id, min(note_id), x, y FROM places GROUP BY group_id) p
+             WHERE p.group_id = groups.id",
             [],
         )?;
         let mut group = change.prepare(
@@ -615,6 +670,48 @@ pub enum Target {
     Group(i64),
 }
 
+fn next_group(connection: &Connection) -> rusqlite::Result<i64> {
+    connection.query_row(
+        "SELECT 1 + max(ifnull((SELECT max(id) FROM groups), 0),
+             ifnull((SELECT max(group_id) FROM places), 0))",
+        [],
+        |row| row.get(0),
+    )
+}
+
+struct Taken {
+    group: Option<i64>,
+    x: f64,
+    y: f64,
+    /// Held by the title of a group without notes.
+    empty: bool,
+}
+
+/// Every place on the canvas that is taken when some notes are not counted.
+fn taken(connection: &Connection, without: &[i64]) -> rusqlite::Result<Vec<Taken>> {
+    let mut taken = connection
+        .prepare("SELECT note_id, group_id, x, y FROM places")?
+        .query_map([], |row| {
+            let (group, x, y) = (row.get(1)?, row.get(2)?, row.get(3)?);
+            Ok((row.get(0)?, Taken { group, x, y, empty: false }))
+        })?
+        .filter(|found| !matches!(found, Ok((note, _)) if without.contains(note)))
+        .map(|found| found.map(|(_, place)| place))
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let named = connection
+        .prepare("SELECT id, x, y FROM groups WHERE by_hand AND x IS NOT NULL")?
+        .query_map([], |row| {
+            Ok(Taken { group: Some(row.get(0)?), x: row.get(1)?, y: row.get(2)?, empty: true })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for title in named {
+        if taken.iter().all(|place| place.group != title.group) {
+            taken.push(title);
+        }
+    }
+    Ok(taken)
+}
+
 /// Puts notes where someone dropped them, near a point on the canvas.
 pub fn move_notes(
     connection: &Connection,
@@ -626,21 +723,20 @@ pub fn move_notes(
     let group = match target {
         Target::Loose => None,
         Target::Group(group) => Some(group),
-        Target::New => Some(change.query_row(
-            "SELECT 1 + max(ifnull((SELECT max(id) FROM groups), 0),
-                 ifnull((SELECT max(group_id) FROM places), 0))",
-            [],
-            |row| row.get(0),
-        )?),
+        Target::New => Some(next_group(&change)?),
     };
-    let staying = change
-        .prepare("SELECT note_id, group_id, x, y FROM places")?
-        .query_map([], |row| {
-            Ok((row.get(0)?, Place { group: row.get(1)?, x: row.get(2)?, y: row.get(3)? }))
-        })?
-        .filter(|found| !matches!(found, Ok((note, _)) if notes.contains(note)))
-        .map(|found| found.map(|(_, place)| place))
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let (mut staying, mut point) = (taken(&change, notes)?, point);
+    if group.is_some() && taken(&change, &[])?.iter().all(|place| place.group != group || place.empty) {
+        // The first notes of a group without notes go where its title is.
+        if let Some(place) = staying.iter().find(|place| place.group == group) {
+            point = (place.x, place.y);
+        }
+    }
+    staying.retain(|place| !place.empty || place.group != group);
+    let staying: Vec<Place> = staying
+        .into_iter()
+        .map(|Taken { group, x, y, .. }| Place { group, x, y })
+        .collect();
     let places = arrange::places_near(point, group, notes.len(), &staying);
     for (note, place) in notes.iter().zip(places) {
         change.execute(
@@ -651,9 +747,37 @@ pub fn move_notes(
     change.commit()
 }
 
-/// Gives a group a name of someone's own. Without one, it is named automatically again.
+fn tidy(title: &str) -> String {
+    title.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Starts a group without notes near a point on the canvas.
+pub fn add_group(
+    connection: &Connection,
+    title: &str,
+    point: (f64, f64),
+) -> rusqlite::Result<()> {
+    let title = tidy(title);
+    if title.is_empty() {
+        return Ok(());
+    }
+    let group = next_group(connection)?;
+    let staying: Vec<Place> = taken(connection, &[])?
+        .into_iter()
+        .map(|Taken { group, x, y, .. }| Place { group, x, y })
+        .collect();
+    let place = arrange::places_near(point, Some(group), 1, &staying)[0];
+    connection.execute(
+        "INSERT INTO groups (id, title, by_hand, x, y) VALUES (?1, ?2, 1, ?3, ?4)",
+        params![group, title, place.x, place.y],
+    )?;
+    Ok(())
+}
+
+/// Gives a group a name of someone's own. Without one, it is named automatically again, or is gone
+/// if it has no notes.
 pub fn rename_group(connection: &Connection, id: i64, title: &str) -> rusqlite::Result<()> {
-    let title: String = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    let title = tidy(title);
     connection.execute(
         "UPDATE groups SET title = ?2, by_hand = ?3 WHERE id = ?1",
         params![id, title, !title.is_empty()],
@@ -675,6 +799,15 @@ pub struct Card {
 pub struct Canvas {
     pub cards: Vec<Card>,
     pub titles: HashMap<i64, String>,
+    /// Groups that have a title and no notes.
+    pub empty: Vec<Empty>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Empty {
+    pub id: i64,
+    x: f64,
+    y: f64,
 }
 
 /// As much of a note as fits on its card, in characters.
@@ -703,7 +836,16 @@ pub fn canvas(connection: &Connection) -> rusqlite::Result<Canvas> {
         .prepare("SELECT id, title FROM groups")?
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
-    Ok(Canvas { cards, titles })
+    let empty = connection
+        .prepare(
+            "SELECT id, x, y FROM groups WHERE by_hand AND x IS NOT NULL AND id NOT IN
+                 (SELECT p.group_id FROM places p JOIN notes n ON n.id = p.note_id
+                  WHERE p.group_id IS NOT NULL AND n.deleted_at IS NULL)
+             ORDER BY id",
+        )?
+        .query_map([], |row| Ok(Empty { id: row.get(0)?, x: row.get(1)?, y: row.get(2)? }))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(Canvas { cards, titles, empty })
 }
 
 pub fn setting(connection: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
@@ -747,7 +889,7 @@ mod tests {
 
     fn arrange(connection: &Connection, reason: Reason) -> rusqlite::Result<()> {
         let waiting = to_arrange(connection, reason)?.expect("something to arrange");
-        let arrangement = crate::arrange::arrange(&waiting.items, waiting.by_meaning);
+        let arrangement = crate::arrange::arrange(&waiting.items, &waiting.named, waiting.by_meaning);
         save_arrangement(connection, &arrangement, &waiting)
     }
 
@@ -914,12 +1056,16 @@ mod tests {
              INSERT INTO groups (id, title) VALUES (1, 'Study');
              ALTER TABLE places DROP COLUMN by_hand;
              ALTER TABLE groups DROP COLUMN by_hand;
+             ALTER TABLE groups DROP COLUMN x;
+             ALTER TABLE groups DROP COLUMN y;
+             ALTER TABLE groups DROP COLUMN meaning;
+             ALTER TABLE groups DROP COLUMN read_title;
              PRAGMA user_version = 6;",
         )?;
         set_setting(&connection, "grouped_by", model_files::VERSION)?;
         initialize(&connection)?;
         arrange(&connection, Reason::Changes)?;
-        let Canvas { cards, titles } = canvas(&connection)?;
+        let Canvas { cards, titles, .. } = canvas(&connection)?;
         let groups: Vec<_> = cards.iter().map(|card| card.group).collect();
         assert_eq!(groups[..4], [Some(1); 4]);
         assert!(groups[4].is_some_and(|group| group != 1));
@@ -938,7 +1084,7 @@ mod tests {
         rename_group(&connection, 1, "Outside")?;
         save(&connection, None, "Garden shed")?;
         arrange(&connection, Reason::Changes)?;
-        let Canvas { cards, titles } = canvas(&connection)?;
+        let Canvas { cards, titles, .. } = canvas(&connection)?;
         assert!(cards.iter().all(|card| card.group == Some(1)));
         assert_eq!(titles, HashMap::from([(1, "Outside".to_string())]));
         Ok(())
@@ -956,11 +1102,102 @@ mod tests {
         restore(&connection, 1)?;
         arrange(&connection, Reason::ByHand)?;
         assert_eq!(canvas(&connection)?.titles[&1], "Outside");
-        // Once the note is gone for good, so is the group.
+        // Even when the note is gone for good, the group stays until its name is cleared.
         delete(&connection, 1)?;
         purge_deleted(&connection)?;
         arrange(&connection, Reason::ByHand)?;
-        assert!(canvas(&connection)?.titles.is_empty());
+        let Canvas { titles, empty, .. } = canvas(&connection)?;
+        assert_eq!((titles[&1].as_str(), empty.len()), ("Outside", 1));
+        rename_group(&connection, 1, " ")?;
+        arrange(&connection, Reason::ByHand)?;
+        let Canvas { titles, empty, .. } = canvas(&connection)?;
+        assert!(titles.is_empty() && empty.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_title_waits_for_notes_that_fit_it() -> TestResult {
+        let connection = notebook(&["Alarm", "Zebra"])?;
+        set_setting(&connection, "grouped_by", model_files::VERSION)?;
+        read_all(&connection)?;
+        arrange(&connection, Reason::Changes)?;
+        add_group(&connection, "  ", (0.0, 0.0))?;
+        assert!(canvas(&connection)?.empty.is_empty());
+
+        add_group(&connection, " Animals  I know ", (2640.0, 0.0))?;
+        arrange(&connection, Reason::ByHand)?;
+        let Canvas { cards, titles, empty } = canvas(&connection)?;
+        let group = empty[0].id;
+        assert_eq!((empty[0].x, empty[0].y), (2640.0, 0.0));
+        assert_eq!(titles[&group], "Animals I know");
+        assert!(cards.iter().all(|card| card.group.is_none()));
+
+        // Once the title has been read, a loose note that fits moves to where the title is.
+        let waiting = titles_without_meaning(&connection)?;
+        assert_eq!(waiting, [(group, "Animals I know".to_string())]);
+        save_title_meaning(&connection, group, "Animals I know", &pretend_meaning("Animals"))?;
+        assert!(titles_without_meaning(&connection)?.is_empty());
+        arrange(&connection, Reason::ByHand)?;
+        let Canvas { cards, empty, .. } = canvas(&connection)?;
+        assert!(empty.is_empty());
+        assert_eq!((cards[0].group, cards[0].x, cards[0].y), (Some(group), 2640.0, 0.0));
+        assert_eq!(cards[1].group, None);
+
+        // So does one that is written later. A new name is read again.
+        save(&connection, None, "Ant")?;
+        read_all(&connection)?;
+        arrange(&connection, Reason::Changes)?;
+        assert_eq!(canvas(&connection)?.cards[2].group, Some(group));
+        rename_group(&connection, group, "Zoo")?;
+        assert_eq!(titles_without_meaning(&connection)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn groups_without_notes_keep_their_places() -> TestResult {
+        let connection = notebook(&["Garden", "Dentist"])?;
+        arrange(&connection, Reason::Changes)?;
+        // Two titles on one spot end up beside each other, and away from the notes.
+        for title in ["Lisbon", "Recipes"] {
+            add_group(&connection, title, (0.0, 0.0))?;
+        }
+        arrange(&connection, Reason::ByHand)?;
+        let Canvas { cards, empty, .. } = canvas(&connection)?;
+        let mut spots: Vec<_> = cards.iter().map(|card| (card.x, card.y)).collect();
+        spots.extend(empty.iter().map(|group| (group.x, group.y)));
+        for (index, a) in spots.iter().enumerate() {
+            assert!(spots[..index].iter().all(|b| a != b));
+        }
+
+        // A note dropped on a title takes the place of the empty group.
+        let (lisbon, recipes) = (&empty[0], &empty[1]);
+        move_notes(&connection, &[2], Target::Group(lisbon.id), (lisbon.x + 90.0, lisbon.y - 70.0))?;
+        arrange(&connection, Reason::ByHand)?;
+        let Canvas { cards, empty, .. } = canvas(&connection)?;
+        assert_eq!((cards[1].x, cards[1].y), (lisbon.x, lisbon.y));
+        assert_eq!(empty.iter().map(|group| group.id).collect::<Vec<_>>(), [recipes.id]);
+
+        // When its last note leaves, the title is still there.
+        move_notes(&connection, &[2], Target::New, (lisbon.x, lisbon.y))?;
+        arrange(&connection, Reason::ByHand)?;
+        let Canvas { cards, titles, empty } = canvas(&connection)?;
+        assert_eq!((empty[0].id, empty[0].x, empty[0].y), (lisbon.id, lisbon.x, lisbon.y));
+        assert_ne!((cards[1].x, cards[1].y), (lisbon.x, lisbon.y));
+        assert_eq!(titles[&lisbon.id], "Lisbon");
+        Ok(())
+    }
+
+    #[test]
+    fn a_whole_group_moves_with_its_name() -> TestResult {
+        let connection = notebook(&["Garden", "Dentist"])?;
+        arrange(&connection, Reason::Changes)?;
+        add_group(&connection, "Mine", (2640.0, 0.0))?;
+        move_notes(&connection, &[1, 2], Target::Group(1), (2640.0, 0.0))?;
+        move_notes(&connection, &[1, 2], Target::Group(1), (0.0, 3680.0))?;
+        arrange(&connection, Reason::ByHand)?;
+        let Canvas { cards, empty, .. } = canvas(&connection)?;
+        assert!(empty.is_empty());
+        assert_eq!((cards[0].group, cards[0].x, cards[0].y), (Some(1), 0.0, 3680.0));
         Ok(())
     }
 

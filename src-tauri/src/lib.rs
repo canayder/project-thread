@@ -141,6 +141,13 @@ fn rename_group(id: i64, title: String, state: State<'_, AppState>) -> Result<Ca
     state.notes(notes::canvas)
 }
 
+/// Starts a group that has a title and no notes yet.
+#[tauri::command(async)]
+fn add_group(title: String, x: f64, y: f64, state: State<'_, AppState>) -> Result<Canvas, String> {
+    state.worker.by_hand(|connection| notes::add_group(connection, &title, (x, y)))?;
+    state.notes(notes::canvas)
+}
+
 fn current_shortcut(app: &AppHandle) -> String {
     app.state::<AppState>()
         .notes(|connection| notes::setting(connection, "shortcut"))
@@ -473,6 +480,7 @@ pub fn run() {
             canvas,
             move_notes,
             rename_group,
+            add_group,
             set_shortcut,
             set_pinned,
             set_transparency,
