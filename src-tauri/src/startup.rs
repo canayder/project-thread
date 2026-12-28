@@ -48,23 +48,27 @@ pub fn prepare(app: &AppHandle) {
 /// name off the list.
 #[cfg(windows)]
 fn under_first_name() -> bool {
-    use windows_registry::CURRENT_USER;
+    use windows_registry::{Key, CURRENT_USER, LOCAL_MACHINE};
     const FIRST: &str = "Project Thread";
     const LISTS: &str = r"Software\Microsoft\Windows\CurrentVersion";
-    let open = |list: &str| {
-        CURRENT_USER.options().read().write().open(format!(r"{LISTS}\{list}"))
+    let listed = |root: &Key| {
+        let open = |list: &str| root.options().read().write().open(format!(r"{LISTS}\{list}"));
+        let Ok(list) = open("Run") else { return false };
+        if list.remove_value(FIRST).is_err() {
+            return false;
+        }
+        // Task Manager keeps the name on the list, and notes the time it was turned off.
+        let Ok(switches) = open(r"Explorer\StartupApproved\Run") else { return true };
+        let turned_off = switches
+            .get_value(FIRST)
+            .is_ok_and(|switch| switch.iter().skip(4).any(|byte| *byte != 0));
+        let _ = switches.remove_value(FIRST);
+        !turned_off
     };
-    let Ok(list) = open("Run") else { return false };
-    if list.remove_value(FIRST).is_err() {
-        return false;
-    }
-    // Task Manager keeps the name on the list, and notes the time it was turned off.
-    let Ok(switches) = open(r"Explorer\StartupApproved\Run") else { return true };
-    let turned_off = switches
-        .get_value(FIRST)
-        .is_ok_and(|switch| switch.iter().skip(4).any(|byte| *byte != 0));
-    let _ = switches.remove_value(FIRST);
-    !turned_off
+    // An app that runs as administrator is on the list of the whole computer.
+    let own = listed(CURRENT_USER);
+    let shared = listed(LOCAL_MACHINE);
+    own || shared
 }
 
 #[cfg(not(windows))]

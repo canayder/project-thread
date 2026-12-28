@@ -43,9 +43,13 @@ def installed():
 def started_with_windows():
     """What Windows starts when someone signs in, by name."""
     path = r"Software\Microsoft\Windows\CurrentVersion\Run"
-    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path) as key:
-        values = [winreg.EnumValue(key, index) for index in range(winreg.QueryInfoKey(key)[1])]
-    return {name: command for name, command, _ in values if name in ("Notecluster", FIRST_NAME)}
+    found = {}
+    # The app is on the second one when it runs as administrator, as it does on GitHub's machines.
+    for root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        with winreg.OpenKey(root, path) as key:
+            values = [winreg.EnumValue(key, index) for index in range(winreg.QueryInfoKey(key)[1])]
+        found |= {name: command for name, command, _ in values if name in ("Notecluster", FIRST_NAME)}
+    return found
 
 
 def install(setup):
@@ -91,6 +95,7 @@ def main():
     time.sleep(1)
     screenshot("released version")
     kept = places()
+    print("Windows started", started_with_windows(), flush=True)
 
     # The app is still running, as it always is.
     if install(new) == before:
