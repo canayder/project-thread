@@ -161,6 +161,9 @@ struct Start {
     taken: Option<String>,
     /// The note to open.
     note: Option<i64>,
+    pinned: bool,
+    /// In percent.
+    transparency: u8,
 }
 
 /// The page calls this once it can take text.
@@ -177,7 +180,42 @@ fn page_ready(app: AppHandle) -> Start {
         show(&app);
     }
     let note = state.wanted_note.lock().ok().and_then(|mut note| note.take());
-    Start { taken: taken.then_some(shortcut), note }
+    Start {
+        taken: taken.then_some(shortcut),
+        note,
+        pinned: pinned(&state),
+        transparency: state
+            .notes(|connection| notes::setting(connection, "transparency"))
+            .ok()
+            .flatten()
+            .and_then(|percent| percent.parse().ok())
+            .unwrap_or(0),
+    }
+}
+
+fn pinned(state: &AppState) -> bool {
+    let setting = state.notes(|connection| notes::setting(connection, "pinned"));
+    matches!(setting, Ok(Some(pinned)) if pinned == "yes")
+}
+
+/// Keeps the window above all others, or stops doing so.
+#[tauri::command]
+fn set_pinned(
+    pinned: bool,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    window.set_always_on_top(pinned).map_err(|error| error.to_string())?;
+    let value = if pinned { "yes" } else { "no" };
+    state.notes(|connection| notes::set_setting(connection, "pinned", value))
+}
+
+/// Only remembers it. The page draws its own paper.
+#[tauri::command]
+fn set_transparency(transparency: u8, state: State<'_, AppState>) -> Result<(), String> {
+    state.notes(|connection| {
+        notes::set_setting(connection, "transparency", &transparency.to_string())
+    })
 }
 
 #[tauri::command]
@@ -385,6 +423,11 @@ pub fn run() {
                 answer(handle, &click);
             }
             reminders::start(handle, reminded);
+            if pinned(&app.state::<AppState>()) {
+                if let Some(window) = app.get_webview_window("main") {
+                    window.set_always_on_top(true)?;
+                }
+            }
             enable_autostart_once(handle);
             build_tray(handle)?;
             let shortcut = current_shortcut(handle);
@@ -411,6 +454,8 @@ pub fn run() {
             matching_notes,
             canvas,
             set_shortcut,
+            set_pinned,
+            set_transparency,
             page_ready,
             show_window,
             hide_window,

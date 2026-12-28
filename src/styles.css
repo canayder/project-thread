@@ -8,7 +8,6 @@
   /* The symbol font draws checkboxes in the colour of the text. */
   font: 16px/1.6 "Segoe UI Variable Text", "Segoe UI", "Segoe UI Symbol", system-ui, sans-serif;
   color: var(--ink);
-  background: var(--paper);
 }
 
 * {
@@ -29,6 +28,8 @@ textarea {
 
 .page {
   height: 100vh;
+  /* Only the paper is see-through, so the text stays easy to read. */
+  background: color-mix(in srgb, var(--paper) var(--solid), transparent);
   display: flex;
   flex-direction: column;
 }
@@ -52,7 +53,8 @@ textarea {
 
 .close,
 .all,
-.box,
+.clear,
+.pin,
 .new {
   float: right;
   width: 44px;
@@ -61,12 +63,49 @@ textarea {
   opacity: 0;
 }
 
-.page:hover :is(.close, .all, .box, .new) {
+.page:hover :is(.close, .all, .clear, .pin, .new),
+.clear[aria-pressed="true"],
+.pin[aria-pressed="true"] {
   opacity: 1;
 }
 
-:is(.close, .all, .box, .new):hover {
+:is(.close, .all, .clear, .pin, .new):hover {
   background: var(--hover);
+}
+
+.clear {
+  position: relative;
+}
+
+/* The start of the track is under the middle of the icon, less how far along the handle was. */
+.slider {
+  position: absolute;
+  top: 100%;
+  left: calc(50% - 12px);
+  padding: 13px 12px 5px;
+  border-radius: 8px;
+  font-size: 12px;
+  color: var(--ink);
+  background: var(--hover);
+}
+
+.track {
+  position: relative;
+  display: block;
+  height: 2px;
+  margin-bottom: 8px;
+  border-radius: 1px;
+  background: var(--quiet);
+}
+
+.track span {
+  position: absolute;
+  top: -5px;
+  width: 12px;
+  height: 12px;
+  margin-left: -6px;
+  border-radius: 6px;
+  background: var(--ink);
 }
 
 textarea {
