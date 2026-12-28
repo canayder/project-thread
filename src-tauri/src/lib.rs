@@ -8,7 +8,7 @@ mod phrases;
 mod reminders;
 mod worker;
 
-use notes::{Canvas, Note};
+use notes::{Canvas, Note, Target};
 use reminders::{Click, Reminder};
 use rusqlite::Connection;
 use serde::Serialize;
@@ -120,6 +120,24 @@ fn matching_notes(
 fn canvas(state: State<'_, AppState>) -> Result<Canvas, String> {
     state.worker.arrange_now()?;
     state.worker.wake(false);
+    state.notes(notes::canvas)
+}
+
+#[tauri::command(async)]
+fn move_notes(
+    ids: Vec<i64>,
+    target: Target,
+    x: f64,
+    y: f64,
+    state: State<'_, AppState>,
+) -> Result<Canvas, String> {
+    state.worker.by_hand(|connection| notes::move_notes(connection, &ids, target, (x, y)))?;
+    state.notes(notes::canvas)
+}
+
+#[tauri::command(async)]
+fn rename_group(id: i64, title: String, state: State<'_, AppState>) -> Result<Canvas, String> {
+    state.worker.by_hand(|connection| notes::rename_group(connection, id, &title))?;
     state.notes(notes::canvas)
 }
 
@@ -453,6 +471,8 @@ pub fn run() {
             cancel_reminder,
             matching_notes,
             canvas,
+            move_notes,
+            rename_group,
             set_shortcut,
             set_pinned,
             set_transparency,

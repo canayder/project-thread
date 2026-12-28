@@ -95,3 +95,9 @@ Quotes|Alıntılar
 Goals|Hedefler
 Volunteering|Gönüllülük
 Dreams|Rüyalar
+Space|Uzay
+Tests|Denemeler
+News|Haberler
+Animals|Hayvanlar
+Museums|Müzeler
+Beach|Plaj

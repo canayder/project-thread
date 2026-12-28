@@ -104,10 +104,17 @@ export function cardAt(scene: Scene, x: number, y: number): Card | undefined {
   );
 }
 
-export function groupAt(scene: Scene, x: number, y: number): Group | undefined {
+/** The group at a point, not counting notes that are being dragged away. */
+export function groupAt(
+  scene: Scene,
+  x: number,
+  y: number,
+  without?: Set<number>,
+): Group | undefined {
   return scene.groups.find((group) =>
     group.cards.some(
       (card) =>
+        !without?.has(card.id) &&
         Math.abs(card.x - x) <= CARD.width / 2 + GAP &&
         Math.abs(card.y - y) <= CARD.height / 2 + GAP,
     ),
@@ -156,7 +163,16 @@ export type View = {
   /** The note that was open, and the one under the pointer. */
   current: number | null;
   hovered: number | null;
+  selected: Set<number>;
+  moving: Moving | null;
+  /** The box being drawn to select notes, in window pixels. */
+  box: Box | null;
 };
+
+export type Box = { left: number; top: number; right: number; bottom: number };
+
+/** Notes being dragged, how far they are from their places, and the group they would join. */
+export type Moving = { ids: Set<number>; x: number; y: number; target: Group | null };
 
 /** Where a group's title was drawn, in window pixels. */
 export type Title = { group: Group; left: number; right: number; y: number };
@@ -182,6 +198,7 @@ export function draw(
   context.fillRect(0, 0, width, height);
   inCanvas();
 
+  const { moving } = view;
   const near = scene.groups.filter(
     (group) =>
       group.right + GAP > left &&
@@ -195,6 +212,7 @@ export function draw(
       group,
       group.cards.filter(
         (card) =>
+          !moving?.ids.has(card.id) &&
           card.x + CARD.width / 2 + GAP > left &&
           card.x - CARD.width / 2 - GAP < right &&
           card.y + CARD.height / 2 + GAP > top &&
@@ -220,6 +238,19 @@ export function draw(
       }
       context.fill();
     }
+    if (moving && moving.target === group) {
+      context.strokeStyle = theme.accent;
+      context.lineWidth = 2 / scale;
+      context.beginPath();
+      context.roundRect(
+        group.left - GAP,
+        group.top - GAP,
+        group.right - group.left + 2 * GAP,
+        group.bottom - group.top + 2 * GAP,
+        32,
+      );
+      context.stroke();
+    }
     context.beginPath();
     for (const card of cards) {
       const x = card.x - CARD.width / 2;
@@ -242,38 +273,33 @@ export function draw(
 
   context.textBaseline = "alphabetic";
   context.textAlign = "left";
-  for (const cards of seen.values()) {
-    for (const card of cards) {
-      if (card.id === view.current || (readable && card.id === view.hovered)) {
-        context.strokeStyle = card.id === view.current ? theme.accent : theme.quiet;
-        context.lineWidth = (card.id === view.current ? 2 : 1) / scale;
-        context.beginPath();
-        context.roundRect(
-          card.x - CARD.width / 2,
-          card.y - CARD.height / 2,
-          CARD.width,
-          CARD.height,
-          12,
-        );
-        context.stroke();
-      }
-      if (!readable) continue;
-      const full = scale >= FULL_TEXT;
-      const style = full ? FULL : LARGE;
-      const lines = full
-        ? (card.full ??= wrap(context, card.text, FULL))
-        : (card.large ??= wrap(context, card.text.split("\n", 1)[0], LARGE));
-      context.font = style.font;
-      context.fillStyle = theme.ink;
-      lines.forEach((line, index) =>
-        context.fillText(
-          line,
-          card.x - CARD.width / 2 + PADDING,
-          card.y - CARD.height / 2 + PADDING + style.line * (index + 0.75),
-        ),
-      );
-    }
-  }
+  const outline = (card: Placed, color: string, width: number) => {
+    context.strokeStyle = color;
+    context.lineWidth = width / scale;
+    context.beginPath();
+    context.roundRect(card.x - CARD.width / 2, card.y - CARD.height / 2, CARD.width, CARD.height, 12);
+    context.stroke();
+  };
+  const details = (card: Placed) => {
+    if (view.selected.has(card.id) || card.id === view.current) outline(card, theme.accent, 2);
+    else if (readable && card.id === view.hovered) outline(card, theme.quiet, 1);
+    if (!readable) return;
+    const full = scale >= FULL_TEXT;
+    const style = full ? FULL : LARGE;
+    const lines = full
+      ? (card.full ??= wrap(context, card.text, FULL))
+      : (card.large ??= wrap(context, card.text.split("\n", 1)[0], LARGE));
+    context.font = style.font;
+    context.fillStyle = theme.ink;
+    lines.forEach((line, index) =>
+      context.fillText(
+        line,
+        card.x - CARD.width / 2 + PADDING,
+        card.y - CARD.height / 2 + PADDING + style.line * (index + 0.75),
+      ),
+    );
+  };
+  for (const cards of seen.values()) cards.forEach(details);
 
   // Titles keep one size on screen, so they can be read however far out you are.
   context.setTransform(ratio, 0, 0, ratio, 0, 0);
@@ -324,6 +350,30 @@ export function draw(
     }
     context.fillStyle = group.id === null ? theme.quiet : theme.ink;
     context.fillText(group.title, x, y);
+  }
+
+  if (moving) {
+    // Above everything else, titles included.
+    inCanvas();
+    context.translate(moving.x, moving.y);
+    context.textAlign = "left";
+    for (const card of scene.cards.filter((other) => moving.ids.has(other.id))) {
+      context.fillStyle = theme.card;
+      context.shadowColor = "rgb(0 0 0 / 0.25)";
+      context.shadowBlur = 16 * ratio;
+      context.beginPath();
+      context.roundRect(card.x - CARD.width / 2, card.y - CARD.height / 2, CARD.width, CARD.height, 12);
+      context.fill();
+      context.shadowColor = "transparent";
+      details(card);
+    }
+  }
+  if (view.box) {
+    context.setTransform(ratio, 0, 0, ratio, 0, 0);
+    context.strokeStyle = theme.accent;
+    context.lineWidth = 1;
+    const { bottom, left, right, top } = view.box;
+    context.strokeRect(left, top, right - left, bottom - top);
   }
   return taken;
 }

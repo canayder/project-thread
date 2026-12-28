@@ -44,6 +44,22 @@ textarea {
   touch-action: none;
 }
 
+.title {
+  position: fixed;
+  z-index: 3;
+  width: 260px;
+  height: 34px;
+  padding: 0 12px;
+  transform: translateX(-50%);
+  border: 1px solid var(--quiet);
+  border-radius: 17px;
+  outline: 0;
+  font: 600 17px/1 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  text-align: center;
+  color: var(--ink);
+  background: var(--paper);
+}
+
 .handle {
   position: relative;
   z-index: 2;

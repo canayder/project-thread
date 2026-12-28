@@ -36,7 +36,9 @@ The app starts with Windows and waits in the tray. `Ctrl+Shift+Space` opens a bl
 
 Hold the half-filled circle and drag sideways to set how see-through the page is. The text and the canvas stay solid. The pin and the transparency are remembered.
 
-On the canvas, scroll to zoom and drag to move around. Click a group to go closer, or a note to open it. `0` shows everything, and `Esc` goes back to the page. Notes are grouped by what they are about, in English, Turkish or a mix of the two. A note in a group keeps its place unless you rewrite it to be about something else.
+On the canvas, scroll to zoom and drag to move around. Click a group to go closer, or a note to open it. `0` shows everything, and `Esc` goes back to the page. Notes are grouped by what they are about, in English, Turkish or a mix of the two. A note in a group keeps its place unless you rewrite it to be about something else, or enough notes about another subject have gathered in the group to form one of their own.
+
+Click a title to rename the group, and clear it to have it named automatically again. Drag a note to another group, or to an empty space to start a new one. To move several, `Ctrl`+click them or hold `Shift` and draw a box around them. What you name and place yourself stays that way.
 
 ## Reminders
 

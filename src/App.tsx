@@ -3,7 +3,7 @@ import { flushSync } from "react-dom";
 import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import { boxAt } from "./boxes";
-import Canvas from "./Canvas";
+import Canvas, { type Target } from "./Canvas";
 import { editFor, hintFor, type Edit } from "./lists";
 import type { CanvasData } from "./scene";
 import { shortcutFrom } from "./shortcut";
@@ -186,6 +186,27 @@ export default function App() {
     [open, switchTo],
   );
 
+  /** Changes the canvas by hand. It answers with how all notes are placed now. */
+  const change = useCallback(
+    (command: string, details: Record<string, unknown>) =>
+      attempt(async () => {
+        const notes = await invoke<CanvasData>(command, details);
+        flushSync(() => setCanvas((shown) => shown && notes));
+      }),
+    [attempt],
+  );
+
+  const moveNotes = useCallback(
+    (ids: number[], target: Target, x: number, y: number) =>
+      change("move_notes", { ids, target, x, y }),
+    [change],
+  );
+
+  const renameGroup = useCallback(
+    (id: number, title: string) => void change("rename_group", { id, title }),
+    [change],
+  );
+
   const deleteNote = useCallback(
     () =>
       attempt(async () => {
@@ -363,7 +384,15 @@ export default function App() {
       className="page"
       style={{ "--solid": `${100 - transparency}%` } as CSSProperties}
     >
-      {canvas && <Canvas current={page.current.id} data={canvas} onOpen={openFromCanvas} />}
+      {canvas && (
+        <Canvas
+          current={page.current.id}
+          data={canvas}
+          onMove={moveNotes}
+          onOpen={openFromCanvas}
+          onRename={renameGroup}
+        />
+      )}
 
       <div className="handle" data-tauri-drag-region>
         <button

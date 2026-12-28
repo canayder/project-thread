@@ -4,6 +4,7 @@
 //! and may ask for matching notes.
 
 use crate::meaning::{Meaning, Model};
+use crate::notes::Reason;
 use crate::{arrange, links, model_files, notes, AppState};
 use rusqlite::Connection;
 use std::error::Error;
@@ -67,9 +68,21 @@ impl Worker {
     /// and tells the canvas.
     pub fn arrange_now(&self) -> Result<(), String> {
         match self.connection.try_lock() {
-            Ok(connection) => arrange(&connection, false).map(|_| ()).map_err(|error| error.to_string()),
+            Ok(connection) => arrange(&connection, Reason::Changes).map(|_| ()).map_err(|error| error.to_string()),
             Err(_) => Ok(()),
         }
+    }
+
+    /// Does what someone did to the canvas, and brings the titles up to date.
+    pub fn by_hand(
+        &self,
+        action: impl FnOnce(&Connection) -> rusqlite::Result<()>,
+    ) -> Result<(), String> {
+        self.with(|connection| {
+            action(connection)?;
+            arrange(connection, Reason::ByHand).map(|_| ())
+        })
+        .map_err(|error| error.to_string())
     }
 
     fn with<T>(&self, action: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Fallible<T> {
@@ -111,8 +124,8 @@ impl Worker {
 }
 
 /// Gives new and changed notes a place. Returns whether anything was arranged.
-fn arrange(connection: &Connection, afresh: bool) -> rusqlite::Result<bool> {
-    let Some(waiting) = notes::to_arrange(connection, afresh)? else {
+fn arrange(connection: &Connection, reason: Reason) -> rusqlite::Result<bool> {
+    let Some(waiting) = notes::to_arrange(connection, reason)? else {
         return Ok(false);
     };
     let arrangement = arrange::arrange(&waiting.items, waiting.by_meaning);
@@ -239,7 +252,7 @@ fn work(app: &AppHandle, wakes: &Receiver<()>, files: &Files) {
             if worker.writing.load(Ordering::Relaxed) && !afresh {
                 return Ok(false);
             }
-            arrange(connection, afresh)
+            arrange(connection, if afresh { Reason::Afresh } else { Reason::Changes })
         });
         match arranged {
             Ok(true) => {

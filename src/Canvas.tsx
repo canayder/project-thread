@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent } from "react";
 import {
   buildScene,
   cardAt,
@@ -9,9 +9,12 @@ import {
   MAX_SCALE,
   MIN_SCALE,
   READABLE,
+  type Box,
   type Camera,
   type CanvasData,
+  type Card,
   type Group,
+  type Moving,
   type Title,
 } from "./scene";
 
@@ -20,15 +23,37 @@ type Props = {
   /** The note that was open, where the view starts. */
   current: number | null;
   onOpen: (id: number) => void;
+  onMove: (ids: number[], target: Target, x: number, y: number) => Promise<void>;
+  onRename: (id: number, title: string) => void;
+};
+
+/** Where notes are dropped: a group, a new one, or among the loose notes. */
+export type Target = "new" | "loose" | { group: number };
+
+/** What a press of the mouse has turned into so far. */
+type Press = {
+  x: number;
+  y: number;
+  dragged: boolean;
+  /** The note it began on, which a drag moves. */
+  card: Card | null;
+  /** Where in the canvas it began. */
+  from: { x: number; y: number };
+  /** With Shift, a drag draws a box around notes, added to these. */
+  kept: Set<number> | null;
 };
 
 const MOVE_TIME = 260;
 /** A press that travels further than this is a drag, not a click. */
 const CLICK_SLACK = 4;
+/** Further out than this, notes are too small to pick up, and a drag moves the view. */
+const MOVABLE = 0.12;
+/** Holding notes this close to the edge of the window moves the view along. */
+const EDGE = 36;
 
 const still = () => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
-export default function Canvas({ data, current, onOpen }: Props) {
+export default function Canvas({ data, current, onMove, onOpen, onRename }: Props) {
   const element = useRef<HTMLCanvasElement>(null);
   const scene = useMemo(() => buildScene(data), [data]);
   /** What to draw, for a movement that started before the notes were arranged again. */
@@ -40,11 +65,18 @@ export default function Canvas({ data, current, onOpen }: Props) {
   const hovered = useRef<number | null>(null);
   const frame = useRef(0);
   const move = useRef(0);
-  const press = useRef<{ x: number; y: number; dragged: boolean } | null>(null);
+  const press = useRef<Press | null>(null);
+  const selected = useRef(new Set<number>());
+  const moving = useRef<Moving | null>(null);
+  const box = useRef<Box | null>(null);
+  const edge = useRef(0);
   const opened = useRef(false);
   const opening = useRef(false);
   const titles = useRef<Title[]>([]);
   const [cursor, setCursor] = useState("default");
+  const [renaming, setRenaming] = useState<{ id: number; title: string; x: number; y: number } | null>(
+    null,
+  );
 
   const redraw = useCallback(() => {
     if (frame.current) return;
@@ -67,6 +99,9 @@ export default function Canvas({ data, current, onOpen }: Props) {
         dark: window.matchMedia("(prefers-color-scheme: dark)").matches,
         current: shown.current.current,
         hovered: hovered.current,
+        selected: selected.current,
+        moving: moving.current,
+        box: box.current,
       });
     });
   }, []);
@@ -111,18 +146,25 @@ export default function Canvas({ data, current, onOpen }: Props) {
 
   /** The note or group that a click at a point in the window would go to. */
   const targetAt = useCallback(
-    (x: number, y: number): { card?: number; group?: Group } => {
+    (x: number, y: number): { card?: Card; group?: Group; title?: Title } => {
       const title = titles.current.find(
         (other) => x > other.left - 8 && x < other.right + 8 && y > other.y - 20 && y < other.y + 8,
       );
-      if (title) return { group: title.group };
+      if (title) return { group: title.group, title };
       const point = locate(x, y);
       // Too far out to tell notes apart, so a click goes closer first.
       if (camera.current.scale < READABLE) return { group: groupAt(scene, point.x, point.y) };
-      return { card: cardAt(scene, point.x, point.y)?.id };
+      return { card: cardAt(scene, point.x, point.y) };
     },
     [locate, scene],
   );
+
+  /** The note that a drag or a selecting click at a point in the window is about. */
+  const cardUnder = (x: number, y: number) => {
+    if (camera.current.scale < MOVABLE || targetAt(x, y).title) return null;
+    const point = locate(x, y);
+    return cardAt(scene, point.x, point.y) ?? null;
+  };
 
   const openCard = useCallback(
     (id: number) => {
@@ -133,6 +175,85 @@ export default function Canvas({ data, current, onOpen }: Props) {
       moveTo({ x: card.x, y: card.y, scale }, () => onOpen(id));
     },
     [moveTo, onOpen, scene],
+  );
+
+  /** Lets go of notes, or of a box around them, without doing anything. */
+  const drop = useCallback(() => {
+    cancelAnimationFrame(edge.current);
+    press.current = null;
+    moving.current = null;
+    box.current = null;
+    redraw();
+  }, [redraw]);
+
+  /** Moves the notes in hand, or the edge of the box, to the pointer. */
+  const drag = useCallback(
+    (x: number, y: number) => {
+      const pressed = press.current;
+      if (!pressed) return;
+      const point = locate(x, y);
+      if (pressed.kept) {
+        const inside = {
+          left: Math.min(pressed.from.x, point.x),
+          top: Math.min(pressed.from.y, point.y),
+          right: Math.max(pressed.from.x, point.x),
+          bottom: Math.max(pressed.from.y, point.y),
+        };
+        box.current = {
+          left: Math.min(pressed.x, x),
+          top: Math.min(pressed.y, y),
+          right: Math.max(pressed.x, x),
+          bottom: Math.max(pressed.y, y),
+        };
+        selected.current = new Set(pressed.kept);
+        for (const card of scene.cards) {
+          const touched =
+            card.x + CARD.width / 2 > inside.left &&
+            card.x - CARD.width / 2 < inside.right &&
+            card.y + CARD.height / 2 > inside.top &&
+            card.y - CARD.height / 2 < inside.bottom;
+          if (touched) selected.current.add(card.id);
+        }
+      } else if (moving.current) {
+        moving.current.x = point.x - pressed.from.x;
+        moving.current.y = point.y - pressed.from.y;
+        moving.current.target = groupAt(scene, point.x, point.y, moving.current.ids) ?? null;
+      }
+      redraw();
+    },
+    [locate, redraw, scene],
+  );
+
+  /** Puts the notes in hand where they are. */
+  const place = useCallback(
+    (card: Card) => {
+      const held = moving.current;
+      press.current = null;
+      cancelAnimationFrame(edge.current);
+      if (!held) return;
+      const from = scene.cards.filter((other) => held.ids.has(other.id));
+      const { group } = from[0];
+      const together = from.every((other) => other.group === group);
+      const home = scene.groups.find((other) => other.id === group);
+      let target: Target;
+      if (held.target) {
+        if (together && held.target.id === group) return drop();
+        target = held.target.id === null ? "loose" : { group: held.target.id };
+      } else if (together && group !== null && home?.cards.length === from.length) {
+        // The whole group moves, and stays the same group.
+        target = { group };
+      } else {
+        target = "new";
+      }
+      const ids = [card.id, ...from.map((other) => other.id).filter((id) => id !== card.id)];
+      selected.current = new Set();
+      // The notes stay under the pointer until the canvas has their new places.
+      void onMove(ids, target, card.x + held.x, card.y + held.y).finally(() => {
+        if (moving.current === held) moving.current = null;
+        redraw();
+      });
+    },
+    [drop, onMove, redraw, scene],
   );
 
   const zoom = useCallback(
@@ -191,6 +312,7 @@ export default function Canvas({ data, current, onOpen }: Props) {
   useEffect(
     () => () => {
       cancelAnimationFrame(move.current);
+      cancelAnimationFrame(edge.current);
       opened.current = false;
     },
     [],
@@ -212,6 +334,17 @@ export default function Canvas({ data, current, onOpen }: Props) {
       zoom(Math.exp(-event.deltaY * lines * speed), event.offsetX, event.offsetY);
     };
     canvas.addEventListener("wheel", onWheel, { passive: false });
+
+    const onEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      if (!selected.current.size && !moving.current && !box.current) return;
+      // Goes no further, where it would leave the canvas.
+      event.stopImmediatePropagation();
+      event.preventDefault();
+      selected.current = new Set();
+      drop();
+    };
+    window.addEventListener("keydown", onEscape, { capture: true });
 
     const onKeyDown = (event: KeyboardEvent) => {
       const middle = [canvas.clientWidth / 2, canvas.clientHeight / 2] as const;
@@ -239,68 +372,162 @@ export default function Canvas({ data, current, onOpen }: Props) {
       resized.disconnect();
       scheme.removeEventListener("change", redraw);
       canvas.removeEventListener("wheel", onWheel);
+      window.removeEventListener("keydown", onEscape, { capture: true });
       window.removeEventListener("keydown", onKeyDown);
       cancelAnimationFrame(frame.current);
       frame.current = 0;
     };
-  }, [moveTo, redraw, scene, zoom]);
+  }, [drop, moveTo, redraw, scene, zoom]);
+
+  /** Moves the view along while notes are held at the edge of the window. */
+  const followEdge = (x: number, y: number) => {
+    cancelAnimationFrame(edge.current);
+    const { clientWidth, clientHeight } = element.current!;
+    const past = (at: number, size: number) =>
+      Math.min(0, at - EDGE) + Math.max(0, at - (size - EDGE));
+    const across = Math.max(-EDGE, Math.min(EDGE, past(x, clientWidth)));
+    const down = Math.max(-EDGE, Math.min(EDGE, past(y, clientHeight)));
+    if (!across && !down) return;
+    const tick = () => {
+      if (!moving.current || !press.current) return;
+      const { scale } = camera.current;
+      camera.current = {
+        x: camera.current.x + (across * 0.3) / scale,
+        y: camera.current.y + (down * 0.3) / scale,
+        scale,
+      };
+      drag(x, y);
+      edge.current = requestAnimationFrame(tick);
+    };
+    edge.current = requestAnimationFrame(tick);
+  };
+
+  const onPointerDown = (event: PointerEvent<HTMLCanvasElement>) => {
+    if (event.button !== 0 || opening.current || moving.current) return;
+    cancelAnimationFrame(move.current);
+    following.current = null;
+    event.currentTarget.setPointerCapture(event.pointerId);
+    const { offsetX: x, offsetY: y } = event.nativeEvent;
+    press.current = {
+      x,
+      y,
+      dragged: false,
+      card: cardUnder(x, y),
+      from: locate(x, y),
+      kept: event.shiftKey ? new Set(selected.current) : null,
+    };
+  };
+
+  const onPointerMove = (event: PointerEvent<HTMLCanvasElement>) => {
+    const { offsetX: x, offsetY: y } = event.nativeEvent;
+    const pressed = press.current;
+    if (!pressed) {
+      const target = targetAt(x, y);
+      const named = target.title && target.group?.id !== null;
+      setCursor(named ? "text" : target.card || target.group ? "pointer" : "grab");
+      const card = target.card?.id ?? null;
+      if (hovered.current !== card) {
+        hovered.current = card;
+        redraw();
+      }
+      return;
+    }
+    const across = x - pressed.x;
+    const down = y - pressed.y;
+    if (!pressed.dragged) {
+      if (Math.hypot(across, down) < CLICK_SLACK) return;
+      pressed.dragged = true;
+      setCursor(pressed.kept ? "crosshair" : "grabbing");
+      const { card } = pressed;
+      if (card && !pressed.kept) {
+        if (!selected.current.has(card.id)) selected.current = new Set();
+        const ids = selected.current.size ? new Set(selected.current) : new Set([card.id]);
+        moving.current = { ids, x: 0, y: 0, target: null };
+      }
+    }
+    if (pressed.kept || moving.current) {
+      drag(x, y);
+      if (moving.current) followEdge(x, y);
+      return;
+    }
+    const { scale } = camera.current;
+    camera.current = {
+      x: camera.current.x - across / scale,
+      y: camera.current.y - down / scale,
+      scale,
+    };
+    press.current = { ...pressed, x, y };
+    redraw();
+  };
+
+  const onPointerUp = (event: PointerEvent<HTMLCanvasElement>) => {
+    const pressed = press.current;
+    if (!pressed) return;
+    setCursor("grab");
+    if (moving.current && pressed.card) return place(pressed.card);
+    drop();
+    if (pressed.dragged) return;
+    const { offsetX, offsetY } = event.nativeEvent;
+    if (event.ctrlKey || event.shiftKey) {
+      const id = pressed.card?.id;
+      if (id !== undefined && !selected.current.delete(id)) selected.current.add(id);
+      return redraw();
+    }
+    const target = targetAt(offsetX, offsetY);
+    if (target.card) return openCard(target.card.id);
+    selected.current = new Set();
+    if (!target.group) return redraw();
+    if (target.title && target.group.id !== null) {
+      const { left, right, y } = target.title;
+      setRenaming({ id: target.group.id, title: target.group.title, x: (left + right) / 2, y });
+      return;
+    }
+    const { clientWidth, clientHeight } = event.currentTarget;
+    const whole = fit([target.group], clientWidth, clientHeight);
+    const point = locate(offsetX, offsetY);
+    moveTo(whole.scale >= READABLE ? whole : { ...point, scale: READABLE * 1.5 });
+  };
 
   return (
-    <canvas
-      aria-label="All notes, by group"
-      className="canvas"
-      onPointerDown={(event) => {
-        if (event.button !== 0 || opening.current) return;
-        cancelAnimationFrame(move.current);
-        following.current = null;
-        event.currentTarget.setPointerCapture(event.pointerId);
-        press.current = { x: event.clientX, y: event.clientY, dragged: false };
-      }}
-      onPointerMove={(event) => {
-        const pressed = press.current;
-        if (pressed) {
-          const x = event.clientX - pressed.x;
-          const y = event.clientY - pressed.y;
-          if (!pressed.dragged && Math.hypot(x, y) < CLICK_SLACK) return;
-          press.current = { x: event.clientX, y: event.clientY, dragged: true };
-          const { scale } = camera.current;
-          camera.current = {
-            x: camera.current.x - x / scale,
-            y: camera.current.y - y / scale,
-            scale,
-          };
-          setCursor("grabbing");
-          redraw();
-          return;
-        }
-        const target = targetAt(event.nativeEvent.offsetX, event.nativeEvent.offsetY);
-        setCursor(target.card !== undefined || target.group ? "pointer" : "grab");
-        if (hovered.current !== (target.card ?? null)) {
-          hovered.current = target.card ?? null;
-          redraw();
-        }
-      }}
-      onPointerUp={(event) => {
-        const pressed = press.current;
-        press.current = null;
-        if (!pressed) return;
-        setCursor("grab");
-        if (pressed.dragged) return;
-        const { offsetX, offsetY } = event.nativeEvent;
-        const target = targetAt(offsetX, offsetY);
-        if (target.card !== undefined) return openCard(target.card);
-        if (!target.group) return;
-        const { clientWidth, clientHeight } = event.currentTarget;
-        const whole = fit([target.group], clientWidth, clientHeight);
-        const point = locate(offsetX, offsetY);
-        moveTo(whole.scale >= READABLE ? whole : { ...point, scale: READABLE * 1.5 });
-      }}
-      onPointerCancel={() => {
-        press.current = null;
-      }}
-      ref={element}
-      style={{ cursor }}
-      tabIndex={0}
-    />
+    <>
+      <canvas
+        aria-label="All notes, by group"
+        className="canvas"
+        onPointerCancel={drop}
+        onPointerDown={onPointerDown}
+        onPointerMove={onPointerMove}
+        onPointerUp={onPointerUp}
+        ref={element}
+        style={{ cursor }}
+        tabIndex={0}
+      />
+      {renaming && (
+        <input
+          aria-label="Cluster title"
+          autoFocus
+          className="title"
+          defaultValue={renaming.title}
+          key={renaming.id}
+          maxLength={60}
+          onBlur={(event) => {
+            const title = event.target.value.trim();
+            setRenaming(null);
+            if (title !== renaming.title) onRename(renaming.id, title);
+          }}
+          onFocus={(event) => event.target.select()}
+          onKeyDown={(event) => {
+            // Letters and arrows are for the title, not for the canvas.
+            event.stopPropagation();
+            if (event.key === "Escape") event.currentTarget.value = renaming.title;
+            if (event.key === "Enter" || event.key === "Escape") {
+              event.preventDefault();
+              element.current?.focus();
+            }
+          }}
+          placeholder="Automatic title"
+          style={{ left: renaming.x, top: renaming.y - 24 }}
+        />
+      )}
+    </>
   );
 }
