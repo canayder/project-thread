@@ -10,6 +10,7 @@ import ctypes
 import os
 import shutil
 import sqlite3
+import struct
 import subprocess
 import sys
 import time
@@ -24,10 +25,12 @@ from smoke_test import (
 SCREEN = (1920, 1080)
 # Behind the window, so that nothing of the computer shows.
 BACKDROP = "#dfe5fb"
-# The pictures are shown small, so everything in the window is larger than usual. Each has the size
-# of the window, and how much larger.
-CANVAS = (1760, 980), 1.5
-PAGE = (1500, 920), 2.25
+# The pictures are shown small, so Windows shows everything larger than usual, in percent.
+SIZES = [100, 125, 150, 175, 200, 225]
+WANTED = 175
+# What the window measures before Windows makes it larger. The canvas gets most of the screen.
+PAGE = (860, 520)
+CANVAS = None
 ALT, LEFT = 0x12, 0x25
 
 ENGLISH = {
@@ -50,9 +53,9 @@ ENGLISH = {
         "pick a detective story for the book club",
         "birthday present for my sister",
     ],
-    "matches": "a warm place for the holidays, maybe Lisbon",
-    "reminder": ["call the dentist, remind me tomorrow at 11", "", "/checkbox", "book the train",
-                 "send the photos to Anna", "pick up the parcel"],
+    "matches": "maybe spend the holidays in Lisbon",
+    "reminder": ["buy a birthday present for Anna, remind me tomorrow at 11", "", "/checkbox",
+                 "wrapping paper", "candles", "balloons"],
     "voice": ("tomorrow-en.wav", "dentist"),
 }
 TURKISH = {
@@ -75,9 +78,9 @@ TURKISH = {
         "kitap kulübü için yeni roman seç",
         "ablama doğum günü hediyesi",
     ],
-    "matches": "tatil için sıcak bir yer, belki Lizbon",
-    "reminder": ["yarın 11'de dişçiyi aramayı hatırlat", "", "/checkbox", "tren biletini al",
-                 "fotoğrafları Ayşe'ye gönder", "kargoyu teslim al"],
+    "matches": "belki yazın Lizbon'a giderim",
+    "reminder": ["yarın 11'de Ayşe'ye doğum günü hediyesi almayı hatırlat", "", "/checkbox",
+                 "hediye paketi", "mumlar", "balonlar"],
     "voice": ("monday-tr.wav", "hatırlat"),
 }
 
@@ -111,29 +114,76 @@ def write(text):
         time.sleep(0.02)
 
 
-def set_screen():
+def set_screen(size):
     mode = Mode()
     mode.size = ctypes.sizeof(Mode)
     user32.EnumDisplaySettingsW(None, -1, ctypes.byref(mode))
-    mode.width, mode.height = SCREEN
+    mode.width, mode.height = size
     mode.fields = 0x180000
     result = user32.ChangeDisplaySettingsW(ctypes.byref(mode), 0)
-    size = user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
-    print("screen:", size, "result:", result, flush=True)
+    print("screen:", screen(), "result:", result, flush=True)
 
 
-def start(executable, look, recording=None):
-    window, zoom = look
+def screen():
+    return user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
+
+
+def enlarge():
+    """Does what the Scale setting of Windows does. Windows has no documented way to do it."""
+    paths, modes = ctypes.c_uint32(), ctypes.c_uint32()
+    user32.GetDisplayConfigBufferSizes(2, ctypes.byref(paths), ctypes.byref(modes))
+    path = (ctypes.c_byte * (72 * paths.value))()
+    mode = (ctypes.c_byte * (64 * modes.value))()
+    user32.QueryDisplayConfig(2, ctypes.byref(paths), path, ctypes.byref(modes), mode, None)
+    adapter_low, adapter_high, source = struct.unpack_from("<LlL", path)
+    # The smallest, current and largest size, counted from the one Windows recommends.
+    sizes = ctypes.create_string_buffer(struct.pack("<lLLlLlll", -3, 32, adapter_low, adapter_high, source, 0, 0, 0), 32)
+    result = user32.DisplayConfigGetDeviceInfo(sizes)
+    smallest, current, largest = struct.unpack_from("<lll", sizes, 20)
+    print("sizes:", smallest, current, largest, "result:", result, flush=True)
+    chosen = min(SIZES.index(WANTED) + smallest, largest)
+    request = ctypes.create_string_buffer(struct.pack("<lLLlLl", -4, 24, adapter_low, adapter_high, source, chosen), 24)
+    result = user32.DisplayConfigSetDeviceInfo(request)
+    print("enlarged, result:", result, flush=True)
+    if result:
+        # Everything also looks larger on a small screen.
+        set_screen((1366, 768))
+    time.sleep(3)
+
+
+def larger():
+    """How many pixels of the screen one of the app's takes."""
+    return user32.GetDpiForWindow(ctypes.c_void_p(page())) / 96
+
+
+def start(executable, size, recording=None):
     environment = dict(os.environ)
-    environment["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = f"--force-device-scale-factor={zoom}"
     if recording:
         environment["NOTECLUSTER_MICROPHONE"] = str(smoke_test.RECORDINGS / recording)
     app = subprocess.Popen([executable], env=environment)
     wait("the page opens", in_front, seconds=90)
-    left, top = ((screen - size) // 2 for screen, size in zip(SCREEN, window))
+    room = [length - 80 for length in screen()]
+    window = [min(round(length * larger()), most) for length, most in zip(size or room, room)]
+    left, top = ((length - part) // 2 for length, part in zip(screen(), window))
     user32.SetWindowPos(ctypes.c_void_p(page()), None, left, top, *window, 0x44)
     time.sleep(1.5)
+    print("window:", window, "larger:", larger(), flush=True)
     return app
+
+
+def on_screen(places, x, y):
+    """Where a place on the canvas is, with every note in view."""
+    across = [x for _, x, _ in places.values()]
+    down = [y for _, _, y in places.values()]
+    left, right, top, bottom = min(across) - 120, max(across) + 120, min(down) - 80, max(down) + 80
+    frame = smoke_test.place()
+    width, height = (frame.right - frame.left) / larger(), (frame.bottom - frame.top) / larger()
+    # The same sums as `fit` in src/scene.ts.
+    scale = min((width - 80) / (right - left), (height - 150) / (bottom - top), 1) * larger()
+    return (
+        round((frame.left + frame.right) / 2 + (x - (left + right) / 2) * scale),
+        round((frame.top + frame.bottom) / 2 + (y - (top + bottom) / 2) * scale),
+    )
 
 
 def take(name):
@@ -155,13 +205,13 @@ def pictures(executable, language, words):
     wait("notes grouped by meaning", by_meaning, seconds=300)
     press(CTRL, MINUS)
     time.sleep(3)
-    places, on_screen = spread()
+    places = spread()[0]
     take(f"{language} 1 all notes")
     titles = "SELECT group_concat(title || ': ' || (SELECT count(*) FROM places WHERE group_id = g.id), ', ') FROM groups g"
     print(language, "groups:", number(titles), flush=True)
     first = next(note for note, (group, _, _) in places.items() if group is not None)
-    x, y = on_screen(*places[first][1:])
     # Beside the note, but still in its group.
+    x, y = on_screen(places, *places[first][1:])
     click((x + 2, y - 2))
     time.sleep(1.5)
     take(f"{language} 2 after a click on a group")
@@ -208,7 +258,10 @@ def pictures(executable, language, words):
 def main():
     executable = sys.argv[1]
     Path(sys.argv[2]).mkdir(parents=True, exist_ok=True)
-    set_screen()
+    # Otherwise Windows gives this script the sizes from before it made everything larger.
+    user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+    set_screen(SCREEN)
+    enlarge()
     user32.ShowWindow(ctypes.c_void_p(user32.FindWindowW("Shell_TrayWnd", None)), 0)
     backdrop = subprocess.Popen(
         [sys.executable, "-c", "import tkinter as t; w = t.Tk(); w.attributes('-fullscreen', True);"
