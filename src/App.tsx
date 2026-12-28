@@ -7,6 +7,7 @@ import Canvas from "./Canvas";
 import { editFor, hintFor, type Edit } from "./lists";
 import type { CanvasData } from "./scene";
 import { shortcutFrom } from "./shortcut";
+import Transparency from "./Transparency";
 
 type Note = { id: number; content: string };
 
@@ -20,8 +21,6 @@ type Page = { id: number | null; text: string; saved: string };
 
 const SAVE_DELAY = 300;
 const MATCH_DELAY = 80;
-/** In percent. Any more and the text gets hard to read. */
-const MOST_TRANSPARENT = 70;
 
 const blankPage = (): Page => ({ id: null, text: "", saved: "" });
 const pageOf = (note: Note): Page => ({ id: note.id, text: note.content, saved: note.content });
@@ -44,7 +43,6 @@ export default function App() {
   const [hint, setHint] = useState<string | null>(null);
   const [pinned, setPinned] = useState(false);
   const [transparency, setTransparency] = useState(0);
-  const [adjusting, setAdjusting] = useState(false);
   const [deletedId, setDeletedId] = useState<number | null>(null);
   const [asking, setAsking] = useState<string | null>(null);
   const [error, setError] = useState("");
@@ -99,7 +97,6 @@ export default function App() {
       setMatches([]);
       setReminders([]);
       setHint(null);
-      setAdjusting(false);
       setDeletedId(null);
       setError("");
       setCanvas(null);
@@ -328,12 +325,6 @@ export default function App() {
         if (event.ctrlKey && !event.altKey && key === "n") return handle(newNote);
         return;
       }
-      if (event.key === "Escape" && adjusting) {
-        return handle(() => {
-          setAdjusting(false);
-          editor.current?.focus();
-        });
-      }
       if (event.key === "Escape") return handle(putAway);
 
       if (event.altKey && !event.ctrlKey && !event.shiftKey) {
@@ -365,7 +356,7 @@ export default function App() {
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [adjusting, asking, canvas, deleteNote, deletedId, matches, newNote, open, pin, putAway, switchTo, text, undoDelete, zoomOut]);
+  }, [asking, canvas, deleteNote, deletedId, matches, newNote, open, pin, putAway, switchTo, text, undoDelete, zoomOut]);
 
   return (
     <main
@@ -407,20 +398,11 @@ export default function App() {
           </svg>
         </button>
         {!canvas && (
-          <button
-            aria-label="Transparency"
-            aria-pressed={adjusting}
-            className="clear"
-            onClick={() => setAdjusting(!adjusting)}
-            tabIndex={-1}
-            title="Transparency"
-            type="button"
-          >
-            <svg aria-hidden="true" height="12" viewBox="0 0 12 12" width="12">
-              <circle cx="6" cy="6" fill="none" r="5" stroke="currentColor" />
-              <path d="M6 1a5 5 0 0 1 0 10z" fill="currentColor" />
-            </svg>
-          </button>
+          <Transparency
+            onChange={setTransparency}
+            onDone={() => void attempt(() => invoke("set_transparency", { transparency }))}
+            value={transparency}
+          />
         )}
         {!canvas && (
           <button
@@ -460,7 +442,6 @@ export default function App() {
         onChange={(event) => {
           page.current.text = event.target.value;
           setText(event.target.value);
-          setAdjusting(false);
           setHint(hintFor(event.target.value, event.target.selectionStart));
         }}
         onClick={({ clientX, clientY, currentTarget: element }) => {
@@ -493,24 +474,6 @@ export default function App() {
           <p>{asking}, or Esc to cancel.</p>
         ) : error ? (
           <p className="error">{error}</p>
-        ) : adjusting ? (
-          <label>
-            Transparency
-            <input
-              autoFocus
-              max={MOST_TRANSPARENT}
-              min={0}
-              onChange={(event) => {
-                const chosen = Number(event.target.value);
-                setTransparency(chosen);
-                void attempt(() => invoke("set_transparency", { transparency: chosen }));
-              }}
-              step={5}
-              type="range"
-              value={transparency}
-            />
-            {transparency}%
-          </label>
         ) : deletedId !== null && !text ? (
           <button onClick={() => void undoDelete(deletedId)} type="button">
             <span>Note deleted. Undo</span>

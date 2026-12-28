@@ -161,15 +161,31 @@ def reminders():
     screenshot("note from the notification")
 
 
+def place():
+    frame = ctypes.wintypes.RECT()
+    window = ctypes.c_void_p(user32.FindWindowW(None, "Project Thread"))
+    user32.GetWindowRect(window, ctypes.byref(frame))
+    return frame
+
+
+def drag(x, y, across):
+    user32.SetCursorPos(x, y)
+    time.sleep(0.3)
+    user32.mouse_event(2, 0, 0, 0, 0)
+    for step in range(1, across + 1):
+        user32.SetCursorPos(x + step, y)
+        time.sleep(0.01)
+    screenshot("transparency slider")
+    user32.mouse_event(4, 0, 0, 0, 0)
+
+
 def pin_and_transparency():
     """Checks the pin over another window, and that the window shows through the page."""
-    window = ctypes.c_void_p(user32.FindWindowW(None, "Project Thread"))
     behind = subprocess.Popen(
         [sys.executable, "-c", "import tkinter as t; w = t.Tk(); w.title('behind');"
          " w.state('zoomed'); w.configure(bg='#ff0000'); w.focus_force(); w.mainloop()"]
     )
-    frame = ctypes.wintypes.RECT()
-    user32.GetWindowRect(window, ctypes.byref(frame))
+    frame = place()
     # Empty paper, below the text and above the footer.
     spot = ((frame.left + frame.right) // 2, (frame.top + frame.bottom) // 2)
     try:
@@ -177,7 +193,7 @@ def pin_and_transparency():
         time.sleep(3)
         color = ImageGrab.grab().getpixel(spot)[:3]
         screenshot("pinned over another window")
-        print("page at 50% over red:", color, flush=True)
+        print("page at about 50% over red:", color, flush=True)
         # Half red shows through white paper, or through dark paper.
         if not (color[0] > 130 and color[0] - color[1] > 90):
             screenshot("failure")
@@ -286,12 +302,13 @@ def main():
     press(CTRL, P)
     pinned = "SELECT count(*) FROM settings WHERE key = 'pinned' AND value = 'yes'"
     wait("Ctrl+P pins the window", lambda: number(pinned) == 1)
+    # The icon is third from the right, and its slider is 96 wide for 70%.
+    frame = place()
+    drag(frame.right - 110, frame.top + 18, 69)
+    chosen = "SELECT ifnull(max(value), 0) FROM settings WHERE key = 'transparency'"
+    wait("transparency set in one drag", lambda: 48 <= int(number(chosen)) <= 52)
     app.kill()
     app.wait()
-    connection = sqlite3.connect(DATABASE)
-    connection.execute("INSERT OR REPLACE INTO settings VALUES ('transparency', '50')")
-    connection.commit()
-    connection.close()
     time.sleep(2)
     app = subprocess.Popen([executable])
     wait("full start while pinned and see-through", in_front)

@@ -34,7 +34,7 @@ The app starts with Windows and waits in the tray. `Ctrl+Shift+Space` opens a bl
 | `Ctrl+P`, or the pin button | Keep the window above all others, or stop |
 | `Ctrl+D` | Delete the note, and `Ctrl+Z` brings it back |
 
-The half-filled circle opens a slider for how see-through the page is. The text and the canvas stay solid. The pin and the transparency are remembered.
+Hold the half-filled circle and drag sideways to set how see-through the page is. The text and the canvas stay solid. The pin and the transparency are remembered.
 
 On the canvas, scroll to zoom and drag to move around. Click a group to go closer, or a note to open it. `0` shows everything, and `Esc` goes back to the page. Notes are grouped by what they are about, in English, Turkish or a mix of the two. A note in a group keeps its place unless you rewrite it to be about something else.
 
