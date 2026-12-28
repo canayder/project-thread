@@ -326,11 +326,11 @@ fn for_each_field<'a>(mut data: &'a [u8], mut each: impl FnMut(u64, Value<'a>) -
 pub mod tests {
     use super::*;
 
-    /// The real model, for the tests that need it. Point PROJECT_THREAD_MODEL at its folder and
+    /// The real model, for the tests that need it. Point NOTECLUSTER_MODEL at its folder and
     /// ORT_DYLIB_PATH at ONNX Runtime.
     pub fn model() -> Model {
         let path = |name| std::env::var_os(name).unwrap_or_else(|| panic!("set {name}"));
-        Model::load(path("PROJECT_THREAD_MODEL").as_ref(), path("ORT_DYLIB_PATH").as_ref()).unwrap()
+        Model::load(path("NOTECLUSTER_MODEL").as_ref(), path("ORT_DYLIB_PATH").as_ref()).unwrap()
     }
 
     #[test]

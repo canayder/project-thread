@@ -2,6 +2,8 @@
 
 It deletes the notes on the computer it runs on, so only run it on one made for testing.
 
+The app was called Project Thread up to version 0.1.36, so this also covers its change of name.
+
 Usage: python scripts/upgrade_test.py <new setup.exe> <folder for screenshots> <released setup.exe>
 """
 
@@ -13,24 +15,43 @@ import sqlite3
 import subprocess
 import sys
 import time
+import winreg
 from pathlib import Path
 
+import smoke_test
 from smoke_test import (
     CTRL, DATABASE, MINUS, N, P, by_meaning, in_front, notes, number, page, placed, press,
     screenshot, user32, visible, wait, write,
 )
 
-APP = Path(os.environ["LOCALAPPDATA"], "Project Thread", "project-thread.exe")
+FIRST_NAME = "Project Thread"
+APP = Path(os.environ["LOCALAPPDATA"], "Notecluster", "notecluster.exe")
+FIRST_APP = Path(os.environ["LOCALAPPDATA"], FIRST_NAME, "project-thread.exe")
+SHORTCUTS = Path(os.environ["APPDATA"], "Microsoft", "Windows", "Start Menu", "Programs")
 WRITTEN = ["garden fence quote", "garden plants", "garden hedge or fence", "dentist on tuesday"]
 TOPMOST = 8
+
+
+def installed():
+    """The app's file, under either name."""
+    found = [app for app in (APP, FIRST_APP) if app.is_file()]
+    if len(found) != 1:
+        sys.exit(f"FAILED: installed are {found}")
+    return found[0]
+
+
+def started_with_windows():
+    """What Windows starts when someone signs in, by name."""
+    path = r"Software\Microsoft\Windows\CurrentVersion\Run"
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path) as key:
+        values = [winreg.EnumValue(key, index) for index in range(winreg.QueryInfoKey(key)[1])]
+    return {name: command for name, command, _ in values if name in ("Notecluster", FIRST_NAME)}
 
 
 def install(setup):
     # Without a window. Someone who installs a new version clicks through the same steps.
     subprocess.run([setup, "/S"], check=True, timeout=300)
-    if not APP.is_file():
-        sys.exit(f"FAILED: {setup} did not install {APP}")
-    return hashlib.sha256(APP.read_bytes()).hexdigest()
+    return hashlib.sha256(installed().read_bytes()).hexdigest()
 
 
 def places():
@@ -44,10 +65,16 @@ def places():
 def main():
     new, _, released = sys.argv[1:]
     Path(sys.argv[2]).mkdir(parents=True, exist_ok=True)
+    if APP.is_file():
+        # From an earlier run. "_?=" makes this wait until it is done.
+        uninstaller = APP.with_name("uninstall.exe")
+        subprocess.run(f'"{uninstaller}" /S _?={APP.parent}', check=True, timeout=300)
     shutil.rmtree(DATABASE.parent, ignore_errors=True)
 
     before = install(released)
-    old_app = subprocess.Popen([APP])
+    # The page has the name that the app has.
+    smoke_test.TITLE = FIRST_NAME if installed() == FIRST_APP else "Notecluster"
+    old_app = subprocess.Popen([installed()])
     wait("released version starts", in_front, seconds=90)
     for text in WRITTEN:
         write(text)
@@ -69,11 +96,19 @@ def main():
     if install(new) == before:
         sys.exit("FAILED: the installer left the old version in place")
     wait("the installer stops the old version", lambda: old_app.poll() is not None)
+    if installed() != APP or (SHORTCUTS / f"{FIRST_NAME}.lnk").exists():
+        sys.exit("FAILED: the app is still there under its first name")
+    if not (SHORTCUTS / "Notecluster.lnk").exists():
+        sys.exit("FAILED: the Start menu does not have the app")
     if visible():
         sys.exit("FAILED: the old window is still there")
 
+    smoke_test.TITLE = "Notecluster"
     app = subprocess.Popen([APP])
     wait("new version starts", in_front, seconds=30)
+    starts = started_with_windows()
+    if list(starts) != ["Notecluster"] or str(APP) not in starts["Notecluster"]:
+        sys.exit(f"FAILED: Windows starts {starts}")
     if notes() != WRITTEN:
         sys.exit(f"FAILED: the notes are now {notes()}")
     if not user32.GetWindowLongW(

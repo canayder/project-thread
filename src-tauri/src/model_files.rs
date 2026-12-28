@@ -123,6 +123,10 @@ impl Model {
         self.files.iter().all(|file| folder.join(file.name).is_file())
     }
 
+    pub fn names(&self) -> impl Iterator<Item = &'static str> {
+        self.files.iter().map(|file| file.name)
+    }
+
     /// In bytes.
     pub fn size(&self) -> u64 {
         self.files.iter().map(|file| file.size).sum()
@@ -234,7 +238,7 @@ mod tests {
     }
 
     fn empty_folder(name: &str) -> PathBuf {
-        let folder = std::env::temp_dir().join(format!("project-thread-{name}"));
+        let folder = std::env::temp_dir().join(format!("notecluster-{name}"));
         let _ = fs::remove_dir_all(&folder);
         fs::create_dir_all(&folder).unwrap();
         folder

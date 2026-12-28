@@ -9,6 +9,8 @@ mod phrases;
 mod reminders;
 mod speech;
 mod spoken;
+mod startup;
+mod store;
 mod voice;
 mod worker;
 
@@ -23,14 +25,12 @@ use std::sync::Mutex;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow, WindowEvent};
-use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use voice::Voice;
 use worker::{Files, Worker};
 
 const DEFAULT_SHORTCUT: &str = "Ctrl+Shift+Space";
-/// Passed when Windows starts the app, so that it waits out of sight.
-const HIDDEN: &str = "--hidden";
+const DATABASE: &str = "project-thread.sqlite";
 
 struct AppState {
     connection: Mutex<Connection>,
@@ -164,7 +164,7 @@ fn current_shortcut(app: &AppHandle) -> String {
 
 fn describe_shortcut(app: &AppHandle, shortcut: &str) {
     if let Some(tray) = app.tray_by_id("main") {
-        let _ = tray.set_tooltip(Some(format!("Project Thread ({shortcut})")));
+        let _ = tray.set_tooltip(Some(format!("Notecluster ({shortcut})")));
     }
 }
 
@@ -207,7 +207,7 @@ fn page_ready(app: AppHandle) -> Start {
     // Anything left over from last time, such as notes that were never read.
     state.worker.wake(false);
     let taken = !app.global_shortcut().is_registered(shortcut.as_str());
-    if taken || wanted || !quiet(std::env::args()) {
+    if taken || wanted || !(quiet(std::env::args()) || store::started_by_windows()) {
         show(&app);
     }
     let note = state.wanted_note.lock().ok().and_then(|mut note| note.take());
@@ -285,7 +285,7 @@ fn show(app: &AppHandle) {
 /// Whether the app was started without anyone asking to see it.
 fn quiet(arguments: impl IntoIterator<Item = String>) -> bool {
     let arguments: Vec<String> = arguments.into_iter().collect();
-    arguments.iter().any(|argument| argument == HIDDEN)
+    arguments.iter().any(|argument| argument == startup::HIDDEN)
         || matches!(reminders::click(arguments), Some(Click::Snooze { .. } | Click::Tomorrow { .. }))
 }
 
@@ -341,9 +341,12 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         "autostart",
         "Start with Windows",
         true,
-        app.autolaunch().is_enabled().unwrap_or(false),
+        false,
         None::<&str>,
     )?;
+    // Windows takes a moment to say, which must not hold up opening the page.
+    let (handle, item) = (app.clone(), autostart.clone());
+    std::thread::spawn(move || item.set_checked(startup::enabled(&handle)));
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
     let separator = PredefinedMenuItem::separator(app)?;
     let menu = Menu::with_items(app, &[&new_note, &separator, &change, &autostart, &quit])?;
@@ -361,13 +364,10 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
                 let _ = app.emit("change-shortcut", ());
             }
             "autostart" => {
-                let launcher = app.autolaunch();
-                let _ = if launcher.is_enabled().unwrap_or(false) {
-                    launcher.disable()
-                } else {
-                    launcher.enable()
-                };
-                let _ = autostart.set_checked(launcher.is_enabled().unwrap_or(false));
+                let (app, item) = (app.clone(), autostart.clone());
+                std::thread::spawn(move || {
+                    let _ = item.set_checked(startup::set(&app, !startup::enabled(&app)));
+                });
             }
             "quit" => ask_page(app, "quit", || app.exit(0)),
             _ => {}
@@ -389,20 +389,13 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
-/// Turns on starting with Windows the first time only, so that turning it off sticks.
-fn enable_autostart_once(app: &AppHandle) {
-    let state = app.state::<AppState>();
-    let offered = state.notes(|connection| notes::setting(connection, "autostart_offered"));
-    if cfg!(debug_assertions) || !matches!(offered, Ok(None)) {
+pub fn run() {
+    if store::started_by_windows() && store::running() {
+        // Someone opened the app before Windows got to it.
         return;
     }
-    if app.autolaunch().enable().is_ok() {
-        let _ =
-            state.notes(|connection| notes::set_setting(connection, "autostart_offered", "yes"));
-    }
-}
-
-pub fn run() {
+    let mut context = tauri::generate_context!();
+    context.config_mut().identifier = store::identifier().into();
     tauri::Builder::default()
         // Must come first, so that a second launch hands over before doing anything else.
         .plugin(tauri_plugin_single_instance::init(|app, arguments, _| {
@@ -415,7 +408,7 @@ pub fn run() {
         }))
         .plugin(
             tauri_plugin_autostart::Builder::new()
-                .arg(HIDDEN)
+                .arg(startup::HIDDEN)
                 .build(),
         )
         .plugin(
@@ -430,7 +423,13 @@ pub fn run() {
         .setup(|app| {
             let app_data_dir = app.path().app_data_dir()?;
             fs::create_dir_all(&app_data_dir)?;
-            let file = app_data_dir.join("project-thread.sqlite");
+            let file = app_data_dir.join(DATABASE);
+            if store::packaged() {
+                let installed = app.path().data_dir()?.join(store::INSTALLED).join(DATABASE);
+                if let Err(error) = store::bring_notes(&installed, &file) {
+                    eprintln!("Could not bring over the notes: {error}");
+                }
+            }
             let connection = Connection::open(&file)?;
             notes::initialize(&connection)?;
             notes::purge_deleted(&connection)?;
@@ -461,7 +460,7 @@ pub fn run() {
                     window.set_always_on_top(true)?;
                 }
             }
-            enable_autostart_once(handle);
+            startup::prepare(handle);
             build_tray(handle)?;
             let shortcut = current_shortcut(handle);
             // A clash with another app is reported to the page by `page_ready`.
@@ -500,6 +499,6 @@ pub fn run() {
             hide_window,
             quit
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Project Thread");
+        .run(context)
+        .expect("error while running Notecluster");
 }

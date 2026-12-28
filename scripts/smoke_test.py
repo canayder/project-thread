@@ -1,6 +1,6 @@
 """Drives the built app on Windows the way a person would, and reports how fast it opens.
 
-Usage: python scripts/smoke_test.py <path to project-thread.exe> <folder for screenshots>
+Usage: python scripts/smoke_test.py <path to notecluster.exe> <folder for screenshots>
 """
 
 import ctypes
@@ -28,10 +28,14 @@ CTRL, SHIFT, ESCAPE, SPACE, MINUS, M, N, P, ENTER = (
     0x11, 0x10, 0x1B, 0x20, 0xBD, 0x4D, 0x4E, 0x50, 0x0D
 )
 ZERO = 0x30
+TITLE = "Notecluster"
 READ_PAGES = "SELECT count(*) FROM links WHERE title LIKE '%Tulip%'"
+# The app was called Project Thread at first, and keeps its notes in the folder of that name.
 MODELS = Path(os.environ["LOCALAPPDATA"], "com.projectthread.desktop")
 RECORDINGS = Path(__file__).parent.parent / "src-tauri" / "voice"
 DATABASE = Path(os.environ["APPDATA"], "com.projectthread.desktop", "project-thread.sqlite")
+# What Windows calls the app, and the kind of address that opens it.
+APP_ID, SCHEME = "com.projectthread.desktop", "project-thread"
 
 
 def press(*keys):
@@ -77,7 +81,7 @@ def explain():
     user32.EnumWindows(callback(lambda window, _: windows.append(window) or True), None)
     for window in windows:
         line = describe(window)
-        if "project-thread" in line or line.endswith("shown"):
+        if "notecluster" in line or line.endswith("shown"):
             print("window:", line, flush=True)
     held = [key for key in range(1, 255) if user32.GetAsyncKeyState(key) & 0x8000]
     print("keys held:", held, flush=True)
@@ -89,7 +93,7 @@ def explain():
 
 def page():
     """The app's window. Another program can have one with the same title, so the title is not enough."""
-    return user32.FindWindowW("Tauri Window", "Project Thread")
+    return user32.FindWindowW("Tauri Window", TITLE)
 
 
 def visible():
@@ -149,7 +153,7 @@ def notifications():
     """How many of the app's notifications Windows is holding."""
     script = (
         "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications,"
-        " ContentType=WindowsRuntime]::History.GetHistory('com.projectthread.desktop').Count"
+        f" ContentType=WindowsRuntime]::History.GetHistory('{APP_ID}').Count"
     )
     command = ["powershell", "-NoProfile", "-Command", script]
     return int(subprocess.run(command, capture_output=True, text=True).stdout.strip() or 0)
@@ -178,12 +182,12 @@ def reminders():
     press(ESCAPE)
     wait("Esc hides the page after a reminder", lambda: not visible())
     # What the buttons on the notification open.
-    os.startfile("project-thread:snooze/1/10")
+    os.startfile(f"{SCHEME}:snooze/1/10")
     wait("snoozed from the notification", lambda: number(waiting) == 1)
     time.sleep(1)
     if visible():
         sys.exit("FAILED: snoozing opened the window")
-    os.startfile(f"project-thread:open/{number('SELECT note_id FROM reminders')}")
+    os.startfile(f"{SCHEME}:open/{number('SELECT note_id FROM reminders')}")
     wait("note opened from the notification", in_front)
     time.sleep(1)
     screenshot("note from the notification")
@@ -356,7 +360,7 @@ def start(executable, recording=None):
     """Starts the app, with a recording to hear in place of the microphone."""
     environment = dict(os.environ)
     if recording:
-        environment["PROJECT_THREAD_MICROPHONE"] = str(RECORDINGS / recording)
+        environment["NOTECLUSTER_MICROPHONE"] = str(RECORDINGS / recording)
     app = subprocess.Popen([executable], env=environment)
     wait("start to page in front", in_front)
     time.sleep(1)
@@ -454,7 +458,7 @@ def main():
     executable = sys.argv[1]
     Path(sys.argv[2]).mkdir(parents=True, exist_ok=True)
 
-    stranger = user32.FindWindowW(None, "Project Thread")
+    stranger = user32.FindWindowW(None, TITLE)
     if stranger:
         print("a window with the app's title, before the app started:", describe(stranger), flush=True)
 
