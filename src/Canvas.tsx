@@ -1,14 +1,17 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent, type PointerEvent } from "react";
 import {
   buildScene,
   cardAt,
   draw,
   fit,
   groupAt,
+  removedAt,
   CARD,
+  GAP,
   MAX_SCALE,
   MIN_SCALE,
   READABLE,
+  TITLE_RISE,
   type Box,
   type Camera,
   type CanvasData,
@@ -25,6 +28,17 @@ type Props = {
   onOpen: (id: number) => void;
   onMove: (ids: number[], target: Target, x: number, y: number) => Promise<void>;
   onRename: (id: number, title: string) => void;
+  onAdd: (title: string, x: number, y: number) => void;
+};
+
+/** The title being typed, in window pixels. A new group has no id, and goes to `at`. */
+type Naming = {
+  id: number | null;
+  title: string;
+  x: number;
+  y: number;
+  empty: boolean;
+  at: { x: number; y: number };
 };
 
 /** Where notes are dropped: a group, a new one, or among the loose notes. */
@@ -53,7 +67,7 @@ const EDGE = 36;
 
 const still = () => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
-export default function Canvas({ data, current, onMove, onOpen, onRename }: Props) {
+export default function Canvas({ data, current, onAdd, onMove, onOpen, onRename }: Props) {
   const element = useRef<HTMLCanvasElement>(null);
   const scene = useMemo(() => buildScene(data), [data]);
   /** What to draw, for a movement that started before the notes were arranged again. */
@@ -74,9 +88,7 @@ export default function Canvas({ data, current, onMove, onOpen, onRename }: Prop
   const opening = useRef(false);
   const titles = useRef<Title[]>([]);
   const [cursor, setCursor] = useState("default");
-  const [renaming, setRenaming] = useState<{ id: number; title: string; x: number; y: number } | null>(
-    null,
-  );
+  const [naming, setNaming] = useState<Naming | null>(null);
 
   const redraw = useCallback(() => {
     if (frame.current) return;
@@ -476,16 +488,30 @@ export default function Canvas({ data, current, onMove, onOpen, onRename }: Prop
     const target = targetAt(offsetX, offsetY);
     if (target.card) return openCard(target.card.id);
     selected.current = new Set();
+    const point = locate(offsetX, offsetY);
+    const removed = camera.current.scale >= READABLE && removedAt(scene, point.x, point.y);
+    if (removed && removed.id !== null) return onRename(removed.id, "");
     if (!target.group) return redraw();
     if (target.title && target.group.id !== null) {
       const { left, right, y } = target.title;
-      setRenaming({ id: target.group.id, title: target.group.title, x: (left + right) / 2, y });
+      const { cards, id, title } = target.group;
+      setNaming({ id, title, x: (left + right) / 2, y, empty: cards.length === 0, at: point });
       return;
     }
     const { clientWidth, clientHeight } = event.currentTarget;
     const whole = fit([target.group], clientWidth, clientHeight);
-    const point = locate(offsetX, offsetY);
     moveTo(whole.scale >= READABLE ? whole : { ...point, scale: READABLE * 1.5 });
+  };
+
+  /** Asks for the title of a new group, where there is nothing yet. */
+  const onDoubleClick = (event: MouseEvent<HTMLCanvasElement>) => {
+    const { offsetX: x, offsetY: y } = event.nativeEvent;
+    const point = locate(x, y);
+    if (opening.current || targetAt(x, y).title || groupAt(scene, point.x, point.y)) return;
+    cancelAnimationFrame(move.current);
+    // The title stays where it is typed, and the notes go below it.
+    const down = CARD.height / 2 + GAP + TITLE_RISE / camera.current.scale;
+    setNaming({ id: null, title: "", x, y, empty: true, at: { x: point.x, y: point.y + down } });
   };
 
   return (
@@ -493,6 +519,7 @@ export default function Canvas({ data, current, onMove, onOpen, onRename }: Prop
       <canvas
         aria-label="All notes, by group"
         className="canvas"
+        onDoubleClick={onDoubleClick}
         onPointerCancel={drop}
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
@@ -501,31 +528,33 @@ export default function Canvas({ data, current, onMove, onOpen, onRename }: Prop
         style={{ cursor }}
         tabIndex={0}
       />
-      {renaming && (
+      {naming && (
         <input
           aria-label="Cluster title"
           autoFocus
           className="title"
-          defaultValue={renaming.title}
-          key={renaming.id}
+          defaultValue={naming.title}
+          key={naming.id ?? "new"}
           maxLength={60}
           onBlur={(event) => {
             const title = event.target.value.trim();
-            setRenaming(null);
-            if (title !== renaming.title) onRename(renaming.id, title);
+            setNaming(null);
+            if (title === naming.title) return;
+            if (naming.id === null) onAdd(title, naming.at.x, naming.at.y);
+            else onRename(naming.id, title);
           }}
           onFocus={(event) => event.target.select()}
           onKeyDown={(event) => {
             // Letters and arrows are for the title, not for the canvas.
             event.stopPropagation();
-            if (event.key === "Escape") event.currentTarget.value = renaming.title;
+            if (event.key === "Escape") event.currentTarget.value = naming.title;
             if (event.key === "Enter" || event.key === "Escape") {
               event.preventDefault();
               element.current?.focus();
             }
           }}
-          placeholder="Automatic title"
-          style={{ left: renaming.x, top: renaming.y - 24 }}
+          placeholder={naming.empty ? "Title" : "Automatic title"}
+          style={{ left: `clamp(136px, ${naming.x}px, 100% - 136px)`, top: naming.y - 24 }}
         />
       )}
     </>

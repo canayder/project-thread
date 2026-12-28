@@ -271,6 +271,35 @@ def groups_by_hand():
     time.sleep(1)
     screenshot("canvas arranged by hand")
 
+    for text in ("flights to rome", "hotel booking"):
+        press(CTRL, N)
+        time.sleep(0.2)
+        write(text)
+        time.sleep(1.5)
+    press(CTRL, MINUS)
+    time.sleep(3)
+    spread()
+    frame = place()
+    corner = (frame.left + 45, frame.bottom - 45)
+    click(corner)
+    # The first click only lets go of a selection, so these two make the double-click.
+    time.sleep(1)
+    for _ in range(2):
+        user32.mouse_event(2, 0, 0, 0, 0)
+        user32.mouse_event(4, 0, 0, 0, 0)
+        time.sleep(0.05)
+    time.sleep(0.5)
+    write("travel")
+    screenshot("typing a title in an empty space")
+    press(ENTER)
+    wait("group added with a title", lambda: number("SELECT count(*) FROM groups WHERE title = 'travel'") == 1)
+    joined = (
+        "SELECT count(*) FROM places p JOIN groups g ON g.id = p.group_id WHERE g.title = 'travel'"
+    )
+    wait("loose notes move to the title they fit", lambda: number(joined) == 2, seconds=40)
+    time.sleep(1)
+    screenshot("canvas with a title of its own")
+
 
 def pin_and_transparency():
     """Checks the pin over another window, and that the window shows through the page."""

@@ -213,3 +213,82 @@ test("a click with a shaky hand still opens the note", async ({ app, page }) => 
   await page.keyboard.type("!");
   await expect(app.editor).toHaveValue("planets!");
 });
+
+test.describe("a group that starts with a title", () => {
+  const EMPTY = { ...NOTES, empty: [{ id: 9, x: 1056, y: 736 }] };
+  const TITLED = { ...EMPTY, titles: { ...NOTES.titles, 9: "Lisbon trip" } };
+
+  test("double-click an empty space, type a title and press Enter", async ({ app, page }) => {
+    await app.openCanvas();
+    const spot = await app.at(BLANK);
+    await app.doubleClick(spot);
+    await expect(app.titleBox).toBeFocused();
+    await expect(app.titleBox).toHaveValue("");
+    const box = (await app.titleBox.boundingBox())!;
+    expect(Math.abs(box.x + box.width / 2 - spot.x)).toBeLessThan(3);
+    expect(Math.abs(box.y + box.height / 2 - spot.y)).toBeLessThan(16);
+
+    await page.keyboard.type("Lisbon trip");
+    await page.keyboard.press("Enter");
+    const [added, ...more] = await app.calls("add_group");
+    expect(more).toEqual([]);
+    expect(added.title).toBe("Lisbon trip");
+    // The group goes below its title.
+    expect(added.x).toBeCloseTo(BLANK.x, -1);
+    expect(added.y).toBeGreaterThan(BLANK.y + 100);
+    await app.settle();
+    expect(await app.drawn()).toEqual(expect.arrayContaining(["Lisbon trip", "Drag notes here"]));
+    await expect(app.canvas).toBeFocused();
+  });
+
+  for (const [name, keys] of [
+    ["Esc", ["L", "Escape"]],
+    ["no title", ["Enter"]],
+    ["only spaces", ["Space", "Space", "Enter"]],
+  ] as const) {
+    test(`${name} adds nothing`, async ({ app, page }) => {
+      await app.openCanvas();
+      await app.doubleClick(await app.at(BLANK));
+      for (const key of keys) await page.keyboard.press(key);
+      await expect(app.titleBox).toHaveCount(0);
+      await expect(app.canvas).toBeVisible();
+      expect(await app.calls("add_group")).toEqual([]);
+    });
+  }
+
+  test("a double-click on a group does not ask for a title", async ({ app }) => {
+    await app.openCanvas();
+    // Between two notes of one group.
+    await app.doubleClick(await app.at({ x: 132, y: 0 }));
+    await expect(app.titleBox).toHaveCount(0);
+  });
+
+  test("notes can be dragged into it", async ({ app }) => {
+    await app.openCanvas(TITLED);
+    await app.drag(await app.card(6), await app.at({ x: 1056, y: 736 }));
+    expect(await app.calls("move_notes")).toMatchObject([{ ids: [6], target: { group: 9 } }]);
+    expect(await app.drawn()).not.toContain("Drag notes here");
+    expect(await app.drawn()).toContain("Lisbon trip");
+  });
+
+  test("it can be renamed", async ({ app, page }) => {
+    await app.openCanvas(TITLED);
+    await app.click(await app.title(9));
+    await expect(app.titleBox).toHaveValue("Lisbon trip");
+    await page.keyboard.type("Porto");
+    await page.keyboard.press("Enter");
+    expect(await app.calls("rename_group")).toEqual([{ id: 9, title: "Porto" }]);
+  });
+
+  test("its cross removes it", async ({ app }) => {
+    await app.openCanvas(TITLED);
+    await app.click(await app.at({ x: 1056 + 100, y: 736 - 60 }));
+    expect(await app.calls("rename_group")).toEqual([{ id: 9, title: "" }]);
+    expect(await app.drawn()).not.toContain("Lisbon trip");
+  });
+
+  test("it shows on a canvas without notes", async ({ app }) => {
+    await app.openCanvas({ titles: { 9: "Lisbon trip" }, empty: [{ id: 9, x: 0, y: 0 }] });
+    expect(await app.drawn()).toEqual(expect.arrayContaining(["Lisbon trip", "Drag notes here"]));
+  });
+});
