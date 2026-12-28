@@ -99,8 +99,16 @@ def in_front():
 
 def wait(what, condition, seconds=20):
     start = time.perf_counter()
+    # What was in front, and since when, in case it never happens.
+    seen = []
     while not condition():
+        front = (user32.GetForegroundWindow(), visible())
+        if not seen or seen[-1][1] != front:
+            seen.append((time.perf_counter() - start, front))
         if time.perf_counter() - start > seconds:
+            for after, (window, shown) in seen[-20:]:
+                what = describe(window) if window else "nothing"
+                print(f"after {after:.1f} s, page {'shown' if shown else 'hidden'}: {what}")
             screenshot("failure")
             explain()
             sys.exit(f"FAILED: {what} did not happen within {seconds} s")
