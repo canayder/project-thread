@@ -7,14 +7,10 @@ on:
       run:
         description: The id of that run
         required: true
-  # TEMPORARY, taken out before merging.
-  push:
-    branches: [claude/project-thread-97x5it]
-    paths: [.github/workflows/screenshots.yml, scripts/store_screenshots.py]
 
 permissions:
   actions: read
-  contents: write
+  contents: read
 
 jobs:
   screenshots:
@@ -27,7 +23,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh run download ${{ inputs.run || '52387489644' }} --name notecluster-store --dir store
+          gh run download ${{ inputs.run }} --name notecluster-store --dir store
           Copy-Item store/*.msix app.zip
           Expand-Archive app.zip app
 
@@ -41,17 +37,3 @@ jobs:
         with:
           name: store-pictures
           path: pictures
-
-      # TEMPORARY, taken out before merging.
-      - if: always()
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          mkdir -p temporary/pictures
-          cp pictures/* temporary/pictures/ || true
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -f temporary
-          git commit -m "Pictures to look at"
-          git push origin HEAD:claude/project-thread-97x5it

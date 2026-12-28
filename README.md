@@ -28,6 +28,8 @@ Each release also has an `.msix` package, to upload to the app's submission in [
 
 The Store version keeps its notes in a place of its own, which Windows deletes together with the app. The first time it starts, it copies the notes, settings and models of an app installed with the installers above. After that, the two don't share anything.
 
+The pictures on its Store page come from `scripts/store_screenshots.py`. To take new ones, run the "Store screenshots" workflow with the id of a "Release Windows app" run of a pull request.
+
 ### Icons
 
 After changing `icon.svg` or `icon-small.svg` in `src-tauri/icons`, run `node scripts/make_icons.mjs` to draw all the others.
