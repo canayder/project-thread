@@ -3,6 +3,7 @@
 //!
 //! All times are local wall-clock times, so "9:00" stays 9:00 wherever the computer is.
 
+use crate::spoken::Digits;
 use chrono::{Datelike, Days, Duration, Months, NaiveDate, NaiveDateTime, NaiveTime, Weekday};
 use regex::{Captures, Regex};
 use serde::{Deserialize, Serialize};
@@ -312,7 +313,7 @@ static PIECES: LazyLock<Vec<(Regex, Read)>> = LazyLock::new(|| {
             |found| date(group(found, "day")?, group(found, "month")?.parse().ok(), group(found, "year"))),
         (r"\b(?P<day>\d{1,2})/(?P<month>\d{1,2})\b".into(),
             |found| date(group(found, "day")?, group(found, "month")?.parse().ok(), None)),
-        (format!(r"\b(?:on )?(?:the )?(?P<day>\d{{1,2}})(?:st|nd|rd|th)?(?: of)? (?P<month>{MONTH})(?:'?(?:da|de|ta|te))?(?:,? (?P<year>20\d\d))?\b"),
+        (format!(r"\b(?:on )?(?:the )?(?P<day>\d{{1,2}})(?:st|nd|rd|th)?(?: of)? (?P<month>{MONTH})(?:'?(?:da|de|ta|te|a|e))?(?:,? (?P<year>20\d\d))?\b"),
             |found| date(group(found, "day")?, month(group(found, "month")?), group(found, "year"))),
         (format!(r"\b(?:on )?(?P<month>{MONTH}) (?:the )?(?P<day>\d{{1,2}})(?:st|nd|rd|th)?(?:,? (?P<year>20\d\d))?\b"),
             |found| date(group(found, "day")?, month(group(found, "month")?), group(found, "year"))),
@@ -430,7 +431,11 @@ fn on_line(line: &str) -> Vec<(Phrase, Vec<Range<usize>>)> {
         return Vec::new();
     }
     let done = line.trim_start().starts_with('☑');
-    let pieces = pieces(&folded);
+    let digits = Digits::new(&folded);
+    let mut pieces = pieces(&digits.text);
+    for piece in &mut pieces {
+        piece.range = digits.place(&piece.range);
+    }
     for (ask, _) in &mut asks {
         // In "remind me this Friday", "this" belongs to the day.
         if let Some(piece) = pieces.iter().find(|p| ask.contains(&p.range.start)) {
@@ -852,6 +857,48 @@ mod tests {
             ("Hatırlatma: yarın 9 buçukta diş hekimi", "2026-12-27 09:30"),
             ("bu akşam hatırlat", "2026-12-26 18:00"),
         ]);
+    }
+
+    /// The way the speech model writes down what someone says.
+    #[test]
+    fn reads_spoken_times() {
+        check(NOW, &[
+            ("Remind me tomorrow at eleven to call the dentist", "2026-12-27 11:00"),
+            ("Remind me tomorrow at nine thirty.", "2026-12-27 09:30"),
+            ("Remind me tomorrow eleven to call Ada", "2026-12-27 11:00"),
+            ("Remind me at quarter to nine tomorrow", "2026-12-27 08:45"),
+            ("Remind me tomorrow at a quarter past three", "2026-12-27 15:15"),
+            ("Remind me tomorrow at ten to nine", "2026-12-27 08:50"),
+            ("Remind me next Saturday at half past three", "2027-01-02 15:30"),
+            ("Remind me at two PM to buy milk", "2026-12-26 14:00"),
+            ("Remind me tomorrow at seven o'clock", "2026-12-27 07:00"),
+            ("Remind me in twenty minutes to check the oven", "2026-12-26 10:20"),
+            ("Remind me in forty five minutes", "2026-12-26 10:45"),
+            ("Remind me every Monday at nine thirty", "2026-12-28 09:30 every week"),
+            ("Remind me every fifteen minutes", "2026-12-26 10:15 every 15 minutes"),
+            ("Remind me on the third of March at two pm", "2027-03-03 14:00"),
+            ("Remind me on March twenty first", "2027-03-21 09:00"),
+            ("Remind me on the fifth of every month", "2027-01-05 09:00 every month"),
+            ("Yarın on birde dişçiyi aramayı hatırlat", "2026-12-27 11:00"),
+            ("Yarın saat on bir buçukta hatırlat.", "2026-12-27 11:30"),
+            ("Yirmi dakika sonra fırına bakmayı hatırlat", "2026-12-26 10:20"),
+            ("Kırk beş dakika sonra hatırlat", "2026-12-26 10:45"),
+            ("Gelecek cumartesi üç buçukta hatırlat", "2026-12-26 15:30"),
+            ("Yarın saat dokuza çeyrek kala hatırlat", "2026-12-27 08:45"),
+            ("Yarın dokuzu çeyrek geçe hatırlat", "2026-12-27 09:15"),
+            ("Her pazartesi dokuz buçukta hatırlat", "2026-12-28 09:30 every week"),
+            ("Üç Mart'ta saat on dörtte hatırlat", "2027-03-03 14:00"),
+            ("Üç marta saat ondörtte hatırlat", "2027-03-03 14:00"),
+            ("Yarın akşam yedide hatırlat", "2026-12-27 19:00"),
+            ("Bana yarın onda hatırlat", "2026-12-27 10:00"),
+            ("Her ayın beşinde hatırlat", "2027-01-05 09:00 every month"),
+            ("Remind me to buy three eggs", ""),
+            ("Remind me to meet the two of them on the second floor", ""),
+            ("Bir şey al, hatırlat", ""),
+        ]);
+        assert_eq!(subject("Remind me tomorrow at eleven to call the dentist"), "call the dentist");
+        assert_eq!(subject("Yarın on birde dişçiyi aramayı hatırlat"), "dişçiyi aramayı");
+        assert_eq!(find("Remind me tomorrow at eleven")[0].words, "tomorrow at eleven");
     }
 
     #[test]

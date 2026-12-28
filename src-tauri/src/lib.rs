@@ -1,11 +1,15 @@
 mod arrange;
 mod links;
 mod meaning;
+mod microphone;
 mod model_files;
 mod notes;
 mod notify;
 mod phrases;
 mod reminders;
+mod speech;
+mod spoken;
+mod voice;
 mod worker;
 
 use notes::{Canvas, Note, Target};
@@ -21,6 +25,7 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow, WindowEvent};
 use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
+use voice::Voice;
 use worker::{Files, Worker};
 
 const DEFAULT_SHORTCUT: &str = "Ctrl+Shift+Space";
@@ -30,6 +35,7 @@ const HIDDEN: &str = "--hidden";
 struct AppState {
     connection: Mutex<Connection>,
     worker: Worker,
+    voice: Voice,
     /// The page is loaded and can save its own text before the window hides or the app quits.
     page_ready: AtomicBool,
     /// The page was asked for before it had loaded.
@@ -433,9 +439,11 @@ pub fn run() {
             notes::initialize(&second)?;
             let (worker, wakes) = Worker::new(second);
             let (remind, reminded) = channel();
+            let files = Files::locate(app.handle())?;
             app.manage(AppState {
                 connection: Mutex::new(connection),
                 worker,
+                voice: Voice::new(files.clone()),
                 page_ready: AtomicBool::new(false),
                 wanted: AtomicBool::new(false),
                 wanted_note: Mutex::new(None),
@@ -443,7 +451,7 @@ pub fn run() {
             });
 
             let handle = app.handle();
-            worker::start(handle, wakes, Files::locate(handle)?);
+            worker::start(handle, wakes, files);
             if let Some(click) = reminders::click(std::env::args()) {
                 answer(handle, &click);
             }
@@ -484,6 +492,9 @@ pub fn run() {
             set_shortcut,
             set_pinned,
             set_transparency,
+            voice::start_listening,
+            voice::stop_listening,
+            voice::fetch_speech,
             page_ready,
             show_window,
             hide_window,

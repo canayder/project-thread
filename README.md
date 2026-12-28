@@ -31,6 +31,7 @@ The app starts with Windows and waits in the tray. `Ctrl+Shift+Space` opens a bl
 | `Ctrl+scroll`, a pinch, or `Ctrl+-` | Zoom out from the page to all notes |
 | `Alt+Left`, `Alt+Right` | Step to an older or newer note |
 | `Ctrl+N`, or the + button | Start a new page, from the page or the canvas |
+| `Ctrl+M`, or the microphone button | Talk instead of typing |
 | `Ctrl+P`, or the pin button | Keep the window above all others, or stop |
 | `Ctrl+D` | Delete the note, and `Ctrl+Z` brings it back |
 
@@ -41,6 +42,14 @@ On the canvas, scroll to zoom and drag to move around. Click a group to go close
 Double-click an empty space to start a group with a title of your own. Loose notes that clearly fit it move there, and so do new ones. A title like "Ideas" says too little, so that group learns from the notes you drag in. An empty group stays until you remove it with its cross.
 
 Click a title to rename the group, and clear it to have it named automatically again. Drag a note to another group, or to an empty space to start a new one. To move several, `Ctrl`+click them or hold `Shift` and draw a box around them. What you name and place yourself stays that way.
+
+## Notes by voice
+
+Hold `Ctrl+M` or the microphone button, talk, and let go. After a short press it listens until the next one, or until nobody has said anything for a minute. The words appear where the caret is while you talk. Leaving the page also stops it, and the last words still go to the note they were said for.
+
+Speak English or Turkish. The app hears which one it is. Reminders can be spoken too, such as "remind me tomorrow at eleven" or "yarın on birde hatırlat".
+
+Speech is turned into text on your computer, and no sound is kept or sent anywhere. The model for it, [Nemotron 3.5 ASR](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b) in a [compressed form](https://huggingface.co/onnx-community/nemotron-3.5-asr-streaming-0.6b-onnx-int4), is about 790 MB. The app offers to download it the first time you press the button. It is only in memory while you talk and for two minutes after, so it doesn't slow down opening the app.
 
 ## Reminders
 
@@ -71,6 +80,10 @@ The app opens each page once, in the background, after you leave the note or go 
 ### Changing how notes are compared
 
 The files in `src-tauri/meaning` are part of how notes are compared. After changing one of the text files there, set `PROJECT_THREAD_MODEL` to the model's folder and `ORT_DYLIB_PATH` to ONNX Runtime, and run `cargo test make_built_in -- --ignored` in `src-tauri`.
+
+### Trying speech to text without a microphone
+
+Set `PROJECT_THREAD_MICROPHONE` to a WAV file with one channel of 16-bit samples, and the app hears that instead. `src-tauri/voice` has two, made with the [Piper](https://github.com/OHF-Voice/piper1-gpl) voices [Alba](https://datashare.ed.ac.uk/handle/10283/3270) (CC BY 4.0) and [Fahrettin](https://github.com/NabuCasa/voice-datasets) (CC0). To test the model on them, set `PROJECT_THREAD_SPEECH` to its folder and `ORT_DYLIB_PATH` to ONNX Runtime, and run `cargo test writes_down -- --ignored` in `src-tauri`.
 
 ## Deleting notes
 

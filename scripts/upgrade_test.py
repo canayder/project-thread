@@ -16,8 +16,8 @@ import time
 from pathlib import Path
 
 from smoke_test import (
-    CTRL, DATABASE, MINUS, N, P, by_meaning, in_front, notes, number, placed, press, screenshot,
-    user32, visible, wait, write,
+    CTRL, DATABASE, MINUS, N, P, by_meaning, in_front, notes, number, page, placed, press,
+    screenshot, user32, visible, wait, write,
 )
 
 APP = Path(os.environ["LOCALAPPDATA"], "Project Thread", "project-thread.exe")
@@ -77,7 +77,7 @@ def main():
     if notes() != WRITTEN:
         sys.exit(f"FAILED: the notes are now {notes()}")
     if not user32.GetWindowLongW(
-        ctypes.c_void_p(user32.FindWindowW(None, "Project Thread")), -20
+        ctypes.c_void_p(page()), -20
     ) & TOPMOST:
         sys.exit("FAILED: the window is no longer pinned")
     press(CTRL, MINUS)

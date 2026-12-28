@@ -17,6 +17,8 @@ type Setup = {
   titles?: Record<string, string>;
   empty?: CanvasData["empty"];
   reminders?: { id: number; text: string }[];
+  /** How much has to be fetched before the microphone works, in bytes. */
+  missing?: number;
   start?: { note?: number | null; pinned?: boolean; transparency?: number };
 };
 
@@ -30,6 +32,8 @@ declare global {
       calls: Call[];
       drawn: string[];
       failing: string | null;
+      missing: number | null;
+      emit: (event: string, payload: unknown) => void;
     };
   }
 }
@@ -48,8 +52,25 @@ export const NOTES: Required<Pick<Setup, "cards" | "titles">> = {
 };
 
 /** Stands in for the Rust side. It keeps notes and places, and does no grouping of its own. */
-function pretend({ cards = [], titles = {}, empty = [], reminders = [], start = {} }: Setup) {
-  const app = { cards, titles, empty, calls: [] as Call[], drawn: [] as string[], failing: null };
+function pretend(setup: Setup) {
+  const { cards = [], titles = {}, empty = [], start = {} } = setup;
+  let { reminders = [] } = setup;
+  const callbacks: ((message: unknown) => void)[] = [];
+  const listeners = new Map<number, { event: string; handler: number }>();
+  const app = {
+    cards,
+    titles,
+    empty,
+    calls: [] as Call[],
+    drawn: [] as string[],
+    failing: null,
+    missing: setup.missing ?? null,
+    emit(event: string, payload: unknown) {
+      for (const [id, listener] of listeners) {
+        if (listener.event === event) callbacks[listener.handler]({ event, id, payload });
+      }
+    },
+  };
   window.app = app;
   let next = Math.max(0, ...cards.map((card) => card.id)) + 1;
   const canvas = () => structuredClone({ cards: app.cards, titles: app.titles, empty: app.empty });
@@ -82,6 +103,11 @@ function pretend({ cards = [], titles = {}, empty = [], reminders = [], start = 
       const word = text.trim().split(/\s+/).pop();
       const found = app.cards.filter((card) => card.id !== exclude && word && card.text.includes(word));
       return found.slice(0, 3).map(read);
+    },
+    start_listening: () => app.missing,
+    "plugin:event|listen": ({ event, handler }) => {
+      listeners.set(handler, { event, handler });
+      return handler;
     },
     reminders_of: () => structuredClone(reminders),
     cancel_reminder: ({ id }) => {
@@ -116,9 +142,11 @@ function pretend({ cards = [], titles = {}, empty = [], reminders = [], start = 
     },
   };
   Object.assign(window, {
-    __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
+    __TAURI_EVENT_PLUGIN_INTERNALS__: {
+      unregisterListener: (_: string, id: number) => listeners.delete(id),
+    },
     __TAURI_INTERNALS__: {
-      transformCallback: () => 1,
+      transformCallback: (callback: (message: unknown) => void) => callbacks.push(callback) - 1,
       invoke: async (command: string, details: Record<string, unknown>) => {
         if (!command.startsWith("plugin:")) app.calls.push({ command, details });
         if (command === app.failing) throw "The disk is full.";
@@ -181,6 +209,14 @@ export class App {
   async calls(command: string) {
     const calls = await this.page.evaluate(() => window.app.calls);
     return calls.filter((call) => call.command === command).map((call) => call.details);
+  }
+
+  /** Sends the page an event, as the Rust side does. */
+  async emit(event: string, payload: unknown = null) {
+    await this.page.evaluate(([event, payload]) => window.app.emit(event as string, payload), [
+      event,
+      payload,
+    ]);
   }
 
   drawn() {
