@@ -8,7 +8,6 @@
   /* The symbol font draws checkboxes in the colour of the text. */
   font: 16px/1.6 "Segoe UI Variable Text", "Segoe UI", "Segoe UI Symbol", system-ui, sans-serif;
   color: var(--ink);
-  background: var(--paper);
 }
 
 * {
@@ -29,6 +28,8 @@ textarea {
 
 .page {
   height: 100vh;
+  /* Only the paper is see-through, so the text stays easy to read. */
+  background: color-mix(in srgb, var(--paper) var(--solid), transparent);
   display: flex;
   flex-direction: column;
 }
@@ -52,7 +53,8 @@ textarea {
 
 .close,
 .all,
-.box,
+.clear,
+.pin,
 .new {
   float: right;
   width: 44px;
@@ -61,11 +63,12 @@ textarea {
   opacity: 0;
 }
 
-.page:hover :is(.close, .all, .box, .new) {
+.page:hover :is(.close, .all, .clear, .pin, .new),
+.pin[aria-pressed="true"] {
   opacity: 1;
 }
 
-:is(.close, .all, .box, .new):hover {
+:is(.close, .all, .clear, .pin, .new):hover {
   background: var(--hover);
 }
 
@@ -91,6 +94,23 @@ footer:empty {
 footer p {
   margin: 0;
   padding: 4px 12px;
+}
+
+footer label {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 4px 12px;
+}
+
+footer input {
+  width: 160px;
+  accent-color: var(--quiet);
+  outline: 0;
+}
+
+footer input:focus-visible {
+  accent-color: var(--ink);
 }
 
 footer .error {

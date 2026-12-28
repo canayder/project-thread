@@ -4,6 +4,7 @@ Usage: python scripts/smoke_test.py <path to project-thread.exe> <folder for scr
 """
 
 import ctypes
+import ctypes.wintypes
 import os
 import shutil
 import sqlite3
@@ -20,7 +21,7 @@ user32.FindWindowW.restype = ctypes.c_void_p
 user32.GetForegroundWindow.restype = ctypes.c_void_p
 user32.IsWindowVisible.argtypes = [ctypes.c_void_p]
 
-CTRL, SHIFT, ESCAPE, SPACE, MINUS, N, ENTER = 0x11, 0x10, 0x1B, 0x20, 0xBD, 0x4E, 0x0D
+CTRL, SHIFT, ESCAPE, SPACE, MINUS, N, P, ENTER = 0x11, 0x10, 0x1B, 0x20, 0xBD, 0x4E, 0x50, 0x0D
 READ_PAGES = "SELECT count(*) FROM links WHERE title LIKE '%Tulip%'"
 DATABASE = Path(os.environ["APPDATA"], "com.projectthread.desktop", "project-thread.sqlite")
 
@@ -160,6 +161,32 @@ def reminders():
     screenshot("note from the notification")
 
 
+def pin_and_transparency():
+    """Checks the pin over another window, and that the window shows through the page."""
+    window = ctypes.c_void_p(user32.FindWindowW(None, "Project Thread"))
+    behind = subprocess.Popen(
+        [sys.executable, "-c", "import tkinter as t; w = t.Tk(); w.title('behind');"
+         " w.state('zoomed'); w.configure(bg='#ff0000'); w.focus_force(); w.mainloop()"]
+    )
+    frame = ctypes.wintypes.RECT()
+    user32.GetWindowRect(window, ctypes.byref(frame))
+    # Empty paper, below the text and above the footer.
+    spot = ((frame.left + frame.right) // 2, (frame.top + frame.bottom) // 2)
+    try:
+        wait("another window opens", lambda: bool(user32.FindWindowW(None, "behind")))
+        time.sleep(3)
+        color = ImageGrab.grab().getpixel(spot)[:3]
+        screenshot("pinned over another window")
+        print("page at 50% over red:", color, flush=True)
+        # Half red shows through white paper, or through dark paper.
+        if not (color[0] > 130 and color[0] - color[1] > 90):
+            screenshot("failure")
+            explain()
+            sys.exit("FAILED: the pinned page is not on top or not see-through")
+    finally:
+        behind.kill()
+
+
 def memory(app, when):
     parent = psutil.Process(app.pid)
     used = sum(
@@ -256,6 +283,19 @@ def main():
     press(CTRL, SHIFT, SPACE)
     wait("shortcut to page in front after a rest", in_front)
     reminders()
+    press(CTRL, P)
+    pinned = "SELECT count(*) FROM settings WHERE key = 'pinned' AND value = 'yes'"
+    wait("Ctrl+P pins the window", lambda: number(pinned) == 1)
+    app.kill()
+    app.wait()
+    connection = sqlite3.connect(DATABASE)
+    connection.execute("INSERT OR REPLACE INTO settings VALUES ('transparency', '50')")
+    connection.commit()
+    connection.close()
+    time.sleep(2)
+    app = subprocess.Popen([executable])
+    wait("full start while pinned and see-through", in_front)
+    pin_and_transparency()
     app.kill()
     app.wait()
 

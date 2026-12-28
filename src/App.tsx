@@ -1,14 +1,17 @@
 import { invoke } from "@tauri-apps/api/core";
 import { flushSync } from "react-dom";
 import { listen } from "@tauri-apps/api/event";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import { boxAt } from "./boxes";
 import Canvas from "./Canvas";
-import { editFor, hintFor, toggleBoxes, type Edit } from "./lists";
+import { editFor, hintFor, type Edit } from "./lists";
 import type { CanvasData } from "./scene";
 import { shortcutFrom } from "./shortcut";
 
 type Note = { id: number; content: string };
+
+/** What the app was left like, and what it was started for. */
+type Start = { note: number | null; pinned: boolean; taken: string | null; transparency: number };
 
 type Reminder = { id: number; text: string };
 
@@ -17,6 +20,8 @@ type Page = { id: number | null; text: string; saved: string };
 
 const SAVE_DELAY = 300;
 const MATCH_DELAY = 80;
+/** In percent. Any more and the text gets hard to read. */
+const MOST_TRANSPARENT = 70;
 
 const blankPage = (): Page => ({ id: null, text: "", saved: "" });
 const pageOf = (note: Note): Page => ({ id: note.id, text: note.content, saved: note.content });
@@ -37,6 +42,9 @@ export default function App() {
   const [matches, setMatches] = useState<Note[]>([]);
   const [reminders, setReminders] = useState<Reminder[]>([]);
   const [hint, setHint] = useState<string | null>(null);
+  const [pinned, setPinned] = useState(false);
+  const [transparency, setTransparency] = useState(0);
+  const [adjusting, setAdjusting] = useState(false);
   const [deletedId, setDeletedId] = useState<number | null>(null);
   const [asking, setAsking] = useState<string | null>(null);
   const [error, setError] = useState("");
@@ -91,6 +99,7 @@ export default function App() {
       setMatches([]);
       setReminders([]);
       setHint(null);
+      setAdjusting(false);
       setDeletedId(null);
       setError("");
       setCanvas(null);
@@ -161,6 +170,15 @@ export default function App() {
         await showReminders();
       }),
     [attempt, showReminders],
+  );
+
+  const pin = useCallback(
+    () =>
+      attempt(async () => {
+        await invoke("set_pinned", { pinned: !pinned });
+        setPinned(!pinned);
+      }),
+    [attempt, pinned],
   );
 
   const openFromCanvas = useCallback(
@@ -250,8 +268,10 @@ export default function App() {
   }, [canvas]);
 
   useEffect(() => {
-    void invoke<{ taken: string | null; note: number | null }>("page_ready").then(
-      ({ taken, note }) => {
+    void invoke<Start>("page_ready").then(
+      ({ note, pinned, taken, transparency }) => {
+        setPinned(pinned);
+        setTransparency(transparency);
         if (taken) setAsking(`Another app uses ${taken}. Press a new shortcut`);
         if (note !== null) void openNote(note);
       },
@@ -300,10 +320,19 @@ export default function App() {
       if (event.isComposing) return;
       // With Caps Lock on, letters arrive as capitals.
       const key = event.key.toLowerCase();
+      if (event.ctrlKey && !event.altKey && !event.shiftKey && key === "p") {
+        return handle(() => event.repeat || pin());
+      }
       if (canvas) {
         if (event.key === "Escape") return handle(() => open(page.current));
         if (event.ctrlKey && !event.altKey && key === "n") return handle(newNote);
         return;
+      }
+      if (event.key === "Escape" && adjusting) {
+        return handle(() => {
+          setAdjusting(false);
+          editor.current?.focus();
+        });
       }
       if (event.key === "Escape") return handle(putAway);
 
@@ -336,10 +365,13 @@ export default function App() {
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [asking, canvas, deleteNote, deletedId, matches, newNote, open, putAway, switchTo, text, undoDelete, zoomOut]);
+  }, [adjusting, asking, canvas, deleteNote, deletedId, matches, newNote, open, pin, putAway, switchTo, text, undoDelete, zoomOut]);
 
   return (
-    <main className="page">
+    <main
+      className="page"
+      style={{ "--solid": `${100 - transparency}%` } as CSSProperties}
+    >
       {canvas && <Canvas current={page.current.id} data={canvas} onOpen={openFromCanvas} />}
 
       <div className="handle" data-tauri-drag-region>
@@ -354,6 +386,42 @@ export default function App() {
             <path d="M1 1l8 8M9 1L1 9" stroke="currentColor" strokeLinecap="round" />
           </svg>
         </button>
+        <button
+          aria-label="Keep on top"
+          aria-pressed={pinned}
+          className="pin"
+          onClick={() => void pin()}
+          tabIndex={-1}
+          title={pinned ? "Stop keeping on top (Ctrl+P)" : "Keep on top (Ctrl+P)"}
+          type="button"
+        >
+          <svg aria-hidden="true" height="14" viewBox="0 0 14 14" width="14">
+            <path
+              d="M4.5 1.5h5M5.5 1.5v4L3.5 8.5h7l-2-3v-4"
+              fill={pinned ? "currentColor" : "none"}
+              stroke="currentColor"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+            <path d="M7 8.5v4" stroke="currentColor" strokeLinecap="round" />
+          </svg>
+        </button>
+        {!canvas && (
+          <button
+            aria-label="Transparency"
+            aria-pressed={adjusting}
+            className="clear"
+            onClick={() => setAdjusting(!adjusting)}
+            tabIndex={-1}
+            title="Transparency"
+            type="button"
+          >
+            <svg aria-hidden="true" height="12" viewBox="0 0 12 12" width="12">
+              <circle cx="6" cy="6" fill="none" r="5" stroke="currentColor" />
+              <path d="M6 1a5 5 0 0 1 0 10z" fill="currentColor" />
+            </svg>
+          </button>
+        )}
         {!canvas && (
           <button
             aria-label="All notes"
@@ -368,30 +436,6 @@ export default function App() {
               <rect height="4.5" rx="1" width="4.5" x="7" y="0.5" />
               <rect height="4.5" rx="1" width="4.5" x="0.5" y="7" />
               <rect height="4.5" rx="1" width="4.5" x="7" y="7" />
-            </svg>
-          </button>
-        )}
-        {!canvas && (
-          <button
-            aria-label="Checkbox"
-            className="box"
-            onClick={() => {
-              const element = editor.current;
-              if (!element) return;
-              const { selectionEnd, selectionStart, value } = element;
-              const edit = toggleBoxes(value, selectionStart, selectionEnd);
-              type(element, edit);
-              if (selectionStart === selectionEnd) return;
-              // The lines stay selected, so another click takes the boxes away again.
-              element.setSelectionRange(edit.from, edit.from + edit.insert.length);
-            }}
-            tabIndex={-1}
-            title="Checkbox (or type /checkbox)"
-            type="button"
-          >
-            <svg aria-hidden="true" fill="none" height="12" viewBox="0 0 12 12" width="12">
-              <rect height="10" rx="2" stroke="currentColor" width="10" x="1" y="1" />
-              <path d="M3.5 6l2 2 3-4" stroke="currentColor" strokeLinecap="round" />
             </svg>
           </button>
         )}
@@ -416,6 +460,7 @@ export default function App() {
         onChange={(event) => {
           page.current.text = event.target.value;
           setText(event.target.value);
+          setAdjusting(false);
           setHint(hintFor(event.target.value, event.target.selectionStart));
         }}
         onClick={({ clientX, clientY, currentTarget: element }) => {
@@ -448,6 +493,24 @@ export default function App() {
           <p>{asking}, or Esc to cancel.</p>
         ) : error ? (
           <p className="error">{error}</p>
+        ) : adjusting ? (
+          <label>
+            Transparency
+            <input
+              autoFocus
+              max={MOST_TRANSPARENT}
+              min={0}
+              onChange={(event) => {
+                const chosen = Number(event.target.value);
+                setTransparency(chosen);
+                void attempt(() => invoke("set_transparency", { transparency: chosen }));
+              }}
+              step={5}
+              type="range"
+              value={transparency}
+            />
+            {transparency}%
+          </label>
         ) : deletedId !== null && !text ? (
           <button onClick={() => void undoDelete(deletedId)} type="button">
             <span>Note deleted. Undo</span>

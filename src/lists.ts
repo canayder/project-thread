@@ -66,25 +66,6 @@ export function editFor(key: string, text: string, from: number, to: number): Ed
   return { from, to: from, insert: `\n${indent}${next}${space}` };
 }
 
-/** Gives every selected line a checkbox, or takes the boxes away when all of them have one. */
-export function toggleBoxes(text: string, from: number, to: number): Edit {
-  const start = lineStart(text, from);
-  const end = lineEnd(text, to);
-  const lines = text.slice(start, end).split("\n");
-  const filled = lines.filter((line) => line.trim());
-  const all = filled.length > 0 && filled.every((line) => /^\s*[☐☑] /.test(line));
-  const insert = lines
-    .map((line) => {
-      if (all) return line.replace(/^(\s*)[☐☑] /, "$1");
-      if (/^\s*[☐☑] /.test(line) || (!line.trim() && lines.length > 1)) return line;
-      const bare = line.replace(ITEM, "$1");
-      const indent = /^\s*/.exec(bare)![0];
-      return indent + BOX + bare.slice(indent.length);
-    })
-    .join("\n");
-  return { from: start, to: end, insert };
-}
-
 /** Where the checkboxes are in the text. */
 export function boxes(text: string): number[] {
   return [...text.matchAll(/^[^\S\n]*([☐☑]) /gm)].map(

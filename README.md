@@ -31,7 +31,10 @@ The app starts with Windows and waits in the tray. `Ctrl+Shift+Space` opens a bl
 | `Ctrl+scroll`, a pinch, or `Ctrl+-` | Zoom out from the page to all notes |
 | `Alt+Left`, `Alt+Right` | Step to an older or newer note |
 | `Ctrl+N`, or the + button | Start a new page, from the page or the canvas |
+| `Ctrl+P`, or the pin button | Keep the window above all others, or stop |
 | `Ctrl+D` | Delete the note, and `Ctrl+Z` brings it back |
+
+The half-filled circle opens a slider for how see-through the page is. The text and the canvas stay solid. The pin and the transparency are remembered.
 
 On the canvas, scroll to zoom and drag to move around. Click a group to go closer, or a note to open it. `0` shows everything, and `Esc` goes back to the page. Notes are grouped by what they are about, in English, Turkish or a mix of the two. A note in a group keeps its place unless you rewrite it to be about something else.
 
@@ -49,7 +52,7 @@ A Windows notification appears when it is time. Click it to open the note, or sn
 
 ## Checkboxes and lists
 
-Type `/checkbox` or `[]` and a space, or use the checkbox button, to give a line a checkbox. Click the box to tick it. `/list`, or `-` and a space, starts a list. `Enter` adds the next item, and `Enter` on an empty one ends the list. Ticking a line also stops a reminder on it, unless the reminder repeats.
+Type `/checkbox` or `[]` and a space to give a line a checkbox. Click the box to tick it. `/list`, or `-` and a space, starts a list. `Enter` adds the next item, and `Enter` on an empty one ends the list. Ticking a line also stops a reminder on it, unless the reminder repeats.
 
 ## How it knows what a note is about
 
