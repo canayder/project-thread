@@ -120,6 +120,8 @@ def main():
         ctypes.c_void_p(page()), -20
     ) & TOPMOST:
         sys.exit("FAILED: the window is no longer pinned")
+    # No one presses a key within a few milliseconds of seeing the page.
+    time.sleep(0.5)
     press(CTRL, MINUS)
     time.sleep(3)
     screenshot("new version over the released one")

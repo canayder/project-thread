@@ -22,56 +22,63 @@ from smoke_test import (
 )
 
 SCREEN = (1920, 1080)
-WINDOW = (1500, 900)
 # Behind the window, so that nothing of the computer shows.
 BACKDROP = "#dfe5fb"
-# The pictures are shown small, so everything in the window is larger than usual.
-ZOOM = "1.5"
+# The pictures are shown small, so everything in the window is larger than usual. Each has the size
+# of the window, and how much larger.
+CANVAS = (1760, 980), 1.5
+PAGE = (1500, 920), 2.25
+ALT, LEFT = 0x12, 0x25
 
 ENGLISH = {
     "notes": [
-        "pasta with roasted tomatoes and basil", "lentil soup, more cumin next time",
-        "try the lemon cake recipe again", "buy flour, eggs and butter for baking",
-        "sourdough needs a warmer spot",
-        "flights to Lisbon in May", "book a hotel near the old town in Lisbon",
-        "day trip to Sintra by train", "check that my passport is still valid",
-        "packing list: sun cream, adapter, good shoes",
-        "plant the tulip bulbs before the frost", "prune the roses in February",
-        "the garden fence needs new paint", "water the tomatoes every evening",
-        "gym on Monday and Thursday", "run 5 km without stopping", "stretch after every run",
-        "the physio said to strengthen my knees",
-        "ask the landlord about the boiler", "electricity bill is higher this month",
-        "rent goes up in April", "find a plumber for the kitchen tap",
-        "novel about the lighthouse keeper", "finish the book on Roman history",
+        "pasta with roasted tomatoes and basil",
+        "lentil soup, more cumin next time",
+        "try the lemon cake recipe again",
+        "buy flour, eggs and butter for baking",
+        "flights to Lisbon in May",
+        "book a hotel near the old town in Lisbon",
+        "day trip from Lisbon to Sintra",
+        "packing list for Lisbon: sun cream, adapter",
+        "plant the tulip bulbs in the garden before the frost",
+        "prune the roses in February",
+        "water the garden every evening",
+        "new paint for the garden fence",
+        "novel about the lighthouse keeper",
+        "finish the book about Roman history",
         "return the library books on Friday",
-        "birthday present for my sister", "call grandma on Sunday",
+        "pick a detective story for the book club",
+        "birthday present for my sister",
     ],
     "matches": "a warm place for the holidays, maybe Lisbon",
     "reminder": ["call the dentist, remind me tomorrow at 11", "", "/checkbox", "book the train",
                  "send the photos to Anna", "pick up the parcel"],
-    "voice": "tomorrow-en.wav",
+    "voice": ("tomorrow-en.wav", "dentist"),
 }
 TURKISH = {
     "notes": [
-        "fırında domatesli makarna", "mercimek çorbasına biraz daha kimyon", "limonlu kek tarifi",
-        "kek için un, yumurta ve tereyağı al", "ekmek hamuru daha sıcak yerde dursun",
-        "mayısta Lizbon uçuşlarına bak", "Lizbon'da eski şehre yakın otel",
-        "trenle Sintra'ya günübirlik gezi", "pasaportun süresine bak",
-        "bavul listesi: güneş kremi, adaptör, rahat ayakkabı",
-        "lale soğanlarını dondan önce dik", "gülleri şubatta buda", "bahçe çitini boya",
-        "domatesleri her akşam sula",
-        "pazartesi ve perşembe spor salonu", "durmadan 5 km koş", "koşudan sonra esneme yap",
-        "fizyoterapist dizlerini güçlendir dedi",
-        "ev sahibine kombiyi sor", "elektrik faturası bu ay yüksek", "kira nisanda artıyor",
-        "mutfak musluğu için tesisatçı bul",
-        "deniz feneri bekçisini anlatan roman", "Roma tarihi kitabını bitir",
+        "fırında domatesli makarna",
+        "mercimek çorbasına biraz daha kimyon",
+        "kek için un, yumurta ve tereyağı al",
+        "ekmek hamuru sıcak yerde dursun",
+        "mayısta Lizbon uçuşlarına bak",
+        "Lizbon'da eski şehre yakın otel",
+        "Lizbon'dan trenle Sintra gezisi",
+        "Lizbon için bavul listesi: güneş kremi, adaptör",
+        "bahçeye lale soğanı dik",
+        "bahçedeki gülleri şubatta buda",
+        "bahçe çitini boya",
+        "bahçeyi her akşam sula",
+        "deniz feneri bekçisini anlatan roman",
+        "Roma tarihi kitabını bitir",
         "kütüphane kitaplarını cuma günü geri ver",
-        "ablama doğum günü hediyesi", "pazar günü anneannemi ara",
+        "kitap kulübü için yeni roman seç",
+        "ablama doğum günü hediyesi",
     ],
     "matches": "tatil için sıcak bir yer, belki Lizbon",
     "reminder": ["yarın 11'de dişçiyi aramayı hatırlat", "", "/checkbox", "tren biletini al",
                  "fotoğrafları Ayşe'ye gönder", "kargoyu teslim al"],
-    "voice": "monday-tr.wav",
+    "voice": ("monday-tr.wav", "hatırlat"),
 }
 
 
@@ -115,15 +122,16 @@ def set_screen():
     print("screen:", size, "result:", result, flush=True)
 
 
-def start(executable, recording=None):
+def start(executable, look, recording=None):
+    window, zoom = look
     environment = dict(os.environ)
-    environment["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = f"--force-device-scale-factor={ZOOM}"
+    environment["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = f"--force-device-scale-factor={zoom}"
     if recording:
         environment["NOTECLUSTER_MICROPHONE"] = str(smoke_test.RECORDINGS / recording)
     app = subprocess.Popen([executable], env=environment)
     wait("the page opens", in_front, seconds=90)
-    left, top = ((screen - window) // 2 for screen, window in zip(SCREEN, WINDOW))
-    user32.SetWindowPos(ctypes.c_void_p(page()), None, left, top, *WINDOW, 0x44)
+    left, top = ((screen - size) // 2 for screen, size in zip(SCREEN, window))
+    user32.SetWindowPos(ctypes.c_void_p(page()), None, left, top, *window, 0x44)
     time.sleep(1.5)
     return app
 
@@ -137,42 +145,33 @@ def take(name):
 
 def pictures(executable, language, words):
     shutil.rmtree(DATABASE.parent, ignore_errors=True)
-    stop(start(executable))
+    stop(start(executable, CANVAS))
     connection = sqlite3.connect(DATABASE)
     connection.executemany("INSERT INTO notes (content) VALUES (?)", [(note,) for note in words["notes"]])
     connection.commit()
     connection.close()
 
-    app = start(executable, words["voice"])
+    app = start(executable, CANVAS)
     wait("notes grouped by meaning", by_meaning, seconds=300)
     press(CTRL, MINUS)
     time.sleep(3)
-    take(f"{language} 1 all notes")
     places, on_screen = spread()
-    groups = [group for group, _, _ in places.values() if group is not None]
-    largest = max(set(groups), key=groups.count)
-    first = next(note for note, (group, _, _) in places.items() if group == largest)
+    take(f"{language} 1 all notes")
     titles = "SELECT group_concat(title || ': ' || (SELECT count(*) FROM places WHERE group_id = g.id), ', ') FROM groups g"
     print(language, "groups:", number(titles), flush=True)
+    first = next(note for note, (group, _, _) in places.items() if group is not None)
     x, y = on_screen(*places[first][1:])
     # Beside the note, but still in its group.
     click((x + 2, y - 2))
     time.sleep(1.5)
     take(f"{language} 2 after a click on a group")
+    stop(app)
 
-    press(CTRL, N)
+    recording, last_word = words["voice"]
+    app = start(executable, PAGE, recording)
     write(words["matches"])
     time.sleep(3)
     take(f"{language} 3 matching notes")
-
-    press(CTRL, N)
-    for index, line in enumerate(words["reminder"]):
-        if index:
-            press(ENTER)
-            time.sleep(0.2)
-        write(line)
-    time.sleep(2)
-    take(f"{language} 4 reminder and checkboxes")
 
     press(CTRL, N)
     press(CTRL, M)
@@ -182,10 +181,27 @@ def pictures(executable, language, words):
         wait("speech model fetched", lambda: any(MODELS.glob("nemotron*/encoder.onnx.data")), seconds=600)
         time.sleep(1)
         press(CTRL, M)
-    before = len(notes())
-    wait("words are written down", lambda: len(notes()) > before or len(notes()[-1]) > 20, seconds=40)
-    time.sleep(2)
+    wait("words are written down", lambda: last_word in notes()[-1], seconds=40)
+    time.sleep(1.5)
     take(f"{language} 5 notes by voice")
+    press(CTRL, M)
+    time.sleep(1)
+
+    press(CTRL, N)
+    for index, line in enumerate(words["reminder"]):
+        if index:
+            press(ENTER)
+            time.sleep(0.2)
+        write(line)
+    time.sleep(1)
+    press(CTRL, N)
+    time.sleep(1)
+    stop(app)
+    # While someone types, Windows underlines the words of languages that this computer doesn't have.
+    app = start(executable, PAGE)
+    press(ALT, LEFT)
+    time.sleep(2)
+    take(f"{language} 4 reminder and checkboxes")
     stop(app)
 
 
@@ -193,6 +209,7 @@ def main():
     executable = sys.argv[1]
     Path(sys.argv[2]).mkdir(parents=True, exist_ok=True)
     set_screen()
+    user32.ShowWindow(ctypes.c_void_p(user32.FindWindowW("Shell_TrayWnd", None)), 0)
     backdrop = subprocess.Popen(
         [sys.executable, "-c", "import tkinter as t; w = t.Tk(); w.attributes('-fullscreen', True);"
          f" w.configure(bg='{BACKDROP}'); w.mainloop()"]
