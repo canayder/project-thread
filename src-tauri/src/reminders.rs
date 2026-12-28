@@ -210,10 +210,13 @@ pub enum Click {
     Tomorrow { reminder: i64 },
 }
 
-/// Notifications start the app with an address such as "project-thread:open/5".
+/// Notifications start the app with an address such as "notecluster:open/5".
 pub fn click(arguments: impl IntoIterator<Item = String>) -> Option<Click> {
     arguments.into_iter().find_map(|argument| {
-        let rest = argument.strip_prefix(notify::SCHEME)?.strip_prefix(':')?;
+        let (scheme, rest) = argument.split_once(':')?;
+        if !notify::SCHEMES.contains(&scheme) {
+            return None;
+        }
         let mut parts = rest.trim_matches('/').split('/');
         let (action, id) = (parts.next()?, parts.next()?.parse().ok()?);
         match (action, parts.next()) {
@@ -339,8 +342,9 @@ mod tests {
 
     #[test]
     fn reads_clicks_on_notifications() {
-        let read = |address: &str| click(["project-thread.exe".to_string(), address.to_string()]);
+        let read = |address: &str| click(["notecluster.exe".to_string(), address.to_string()]);
         assert_eq!(read("project-thread:open/5"), Some(Click::Open { note: 5 }));
+        assert_eq!(read("notecluster:open/5"), Some(Click::Open { note: 5 }));
         assert_eq!(
             read("project-thread:snooze/3/10"),
             Some(Click::Snooze { reminder: 3, minutes: 10 }),

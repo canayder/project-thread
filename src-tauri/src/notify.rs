@@ -4,23 +4,33 @@
 //! second launch. That also works for notifications that outlive the app.
 
 use crate::reminders::Due;
+use crate::store;
 use tauri::AppHandle;
 
+/// The kinds of address that open the directly installed app, which was called Project Thread at
+/// first, and the one from the Store. Both can be on the same computer.
+const INSTALLED: &str = "project-thread";
+const STORE: &str = "notecluster";
+pub const SCHEMES: [&str; 2] = [INSTALLED, STORE];
+
 /// The kind of address that opens this app.
-pub const SCHEME: &str = "project-thread";
+fn scheme() -> &'static str {
+    if store::packaged() { STORE } else { INSTALLED }
+}
 
 /// The notification, as Windows takes it. It stays on the screen until it is dealt with.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn describe(reminder: &Due) -> String {
     let Due { id, note, title, text } = reminder;
+    let scheme = scheme();
     let (title, text) = (escape(title), escape(text));
     let button = |name: &str, delay: &str| {
         format!(
-            r#"<action content="{name}" activationType="protocol" arguments="{SCHEME}:snooze/{id}/{delay}"/>"#
+            r#"<action content="{name}" activationType="protocol" arguments="{scheme}:snooze/{id}/{delay}"/>"#
         )
     };
     format!(
-        r#"<toast scenario="reminder" activationType="protocol" launch="{SCHEME}:open/{note}"><visual><binding template="ToastGeneric"><text>{title}</text><text>{text}</text></binding></visual><actions>{}{}{}</actions></toast>"#,
+        r#"<toast scenario="reminder" activationType="protocol" launch="{scheme}:open/{note}"><visual><binding template="ToastGeneric"><text>{title}</text><text>{text}</text></binding></visual><actions>{}{}{}</actions></toast>"#,
         button("Snooze 10 min", "10"),
         button("1 hour", "60"),
         button("Tomorrow", "tomorrow"),
@@ -53,19 +63,20 @@ mod system {
     use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
     use windows_registry::CURRENT_USER;
 
-    /// The name Windows knows the app by. The installer gives it to the Start menu shortcut.
-    const APP: &str = "com.projectthread.desktop";
-
-    /// Tells Windows the app's name and icon, and that it opens its own addresses.
+    /// Tells Windows the app's name and icon, and that it opens its own addresses. For the app from
+    /// the Store, its package does.
     pub fn set_up(app: &AppHandle) -> Result<(), Box<dyn Error>> {
+        if store::packaged() {
+            return Ok(());
+        }
         let icon = app.path().app_data_dir()?.join("notification.png");
         fs::write(&icon, include_bytes!("../icons/notification.png"))?;
-        let key = CURRENT_USER.create(format!(r"Software\Classes\AppUserModelId\{APP}"))?;
-        key.set_string("DisplayName", "Project Thread")?;
+        let key = CURRENT_USER.create(format!(r"Software\Classes\AppUserModelId\{}", store::INSTALLED))?;
+        key.set_string("DisplayName", "Notecluster")?;
         key.set_string("IconUri", icon.to_string_lossy())?;
 
-        let key = CURRENT_USER.create(format!(r"Software\Classes\{SCHEME}"))?;
-        key.set_string("", "URL:Project Thread")?;
+        let key = CURRENT_USER.create(format!(r"Software\Classes\{INSTALLED}"))?;
+        key.set_string("", "URL:Notecluster")?;
         key.set_string("URL Protocol", "")?;
         let program = std::env::current_exe()?;
         key.create(r"shell\open\command")?
@@ -79,7 +90,13 @@ mod system {
         let toast = ToastNotification::CreateToastNotification(&document)?;
         // A newer one takes the place of the same reminder from before.
         toast.SetTag(&HSTRING::from(reminder.id.to_string()))?;
-        ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(APP))?.Show(&toast)
+        let notifier = if store::packaged() {
+            ToastNotificationManager::CreateToastNotifier()?
+        } else {
+            // The installer gives this name to the Start menu shortcut.
+            ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(store::INSTALLED))?
+        };
+        notifier.Show(&toast)
     }
 }
 

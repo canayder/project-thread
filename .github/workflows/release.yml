@@ -8,6 +8,11 @@ on:
 permissions:
   contents: write
 
+# A newer version of a pull request makes the run for the last one pointless.
+concurrency:
+  group: release-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
 jobs:
   windows-release:
     if: github.event.action != 'closed' || github.event.pull_request.merged == true
@@ -41,7 +46,7 @@ jobs:
         shell: pwsh
         run: |
           $config = Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json
-          $config.version = "0.1.$env:GITHUB_RUN_NUMBER"
+          $config.version = "1.0.$env:GITHUB_RUN_NUMBER"
           $json = $config | ConvertTo-Json -Depth 100
           [System.IO.File]::WriteAllText(
             (Join-Path $PWD "src-tauri/tauri.conf.json"),
@@ -55,18 +60,28 @@ jobs:
       - name: Build Windows installers
         run: npm run tauri build
 
+      - name: Build the package for the Microsoft Store
+        run: python scripts/make_package.py "notecluster-store/Notecluster_1.0.${{ github.run_number }}_x64.msix"
+
+      - name: Keep the package for the Microsoft Store
+        if: github.event.action != 'closed'
+        uses: actions/upload-artifact@v4
+        with:
+          name: notecluster-store
+          path: notecluster-store
+
       - name: Try the built app
         if: github.event.action != 'closed'
         run: |
           pip install pillow psutil
-          python scripts/smoke_test.py src-tauri/target/release/project-thread.exe screenshots
+          python scripts/smoke_test.py src-tauri/target/release/notecluster.exe screenshots
 
       - name: Test grouping with the language model
         if: github.event.action != 'closed'
         shell: pwsh
         run: |
           # The app fetched the model while it was tried.
-          $env:PROJECT_THREAD_MODEL = (Get-Item "$env:LOCALAPPDATA/com.projectthread.desktop/embedding*").FullName
+          $env:NOTECLUSTER_MODEL = (Get-Item "$env:LOCALAPPDATA/com.projectthread.desktop/embedding*").FullName
           $env:ORT_DYLIB_PATH = "$PWD/src-tauri/windows/onnxruntime.dll"
           cargo test --manifest-path src-tauri/Cargo.toml --lib -- --ignored --nocapture sample_notes alike about_it
 
@@ -74,7 +89,7 @@ jobs:
         if: github.event.action != 'closed'
         shell: pwsh
         run: |
-          $env:PROJECT_THREAD_SPEECH = (Get-Item "$env:LOCALAPPDATA/com.projectthread.desktop/nemotron*").FullName
+          $env:NOTECLUSTER_SPEECH = (Get-Item "$env:LOCALAPPDATA/com.projectthread.desktop/nemotron*").FullName
           $env:ORT_DYLIB_PATH = "$PWD/src-tauri/windows/onnxruntime.dll"
           cargo test --manifest-path src-tauri/Cargo.toml --lib -- --ignored --nocapture writes_down
 
@@ -84,10 +99,49 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release download --pattern "*setup.exe" --dir released
-          $new = (Get-Item src-tauri/target/release/bundle/nsis/*setup.exe).FullName
-          $released = (Get-Item released/*setup.exe).FullName
-          python scripts/upgrade_test.py $new screenshots $released
+          # The last version with the app's first name, and the latest one.
+          foreach ($tag in @("v0.1.36", (gh release view --json tagName --jq .tagName)) | Select-Object -Unique) {
+            gh release download $tag --pattern "*setup.exe" --dir "released/$tag"
+            $new = (Get-Item src-tauri/target/release/bundle/nsis/*setup.exe).FullName
+            $released = (Get-Item "released/$tag/*setup.exe").FullName
+            python scripts/upgrade_test.py $new "screenshots/over $tag" $released
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+
+      - name: Try the package for the Microsoft Store
+        if: github.event.action != 'closed'
+        # In the newer PowerShell, these commands can't pass the certificate on.
+        shell: powershell
+        run: |
+          # The Store signs the package. Here a certificate made for this one test takes its place.
+          $publisher = ([xml](Get-Content src-tauri/store/AppxManifest.xml)).Package.Identity.Publisher
+          $certificate = New-SelfSignedCertificate -Type Custom -Subject $publisher `
+            -KeyUsage DigitalSignature -CertStoreLocation Cert:\CurrentUser\My `
+            -TextExtension @("2.5.29.37={text}1.3.6.1.5.5.7.3.3", "2.5.29.19={text}")
+          Export-Certificate -Cert $certificate -FilePath test.cer | Out-Null
+          Import-Certificate -FilePath test.cer -CertStoreLocation Cert:\LocalMachine\TrustedPeople | Out-Null
+          Copy-Item notecluster-store/*.msix test.msix
+          $signtool = Get-Item "${env:ProgramFiles(x86)}/Windows Kits/10/bin/10.*/x64/signtool.exe" |
+            Sort-Object { [version]$_.Directory.Parent.Name } | Select-Object -Last 1
+          & $signtool sign /fd SHA256 /sha1 $certificate.Thumbprint test.msix
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Add-AppxPackage ./test.msix
+          python scripts/package_test.py screenshots
+
+      - name: Check the package the way the Microsoft Store does
+        if: github.event.action != 'closed'
+        shell: pwsh
+        run: |
+          $kit = "${env:ProgramFiles(x86)}/Windows Kits/10/App Certification Kit/appcert.exe"
+          New-Item -ItemType Directory -Force screenshots | Out-Null
+          & $kit reset
+          & $kit test -appxpackagepath "$PWD\test.msix" -reportoutputpath "$PWD\screenshots\store-check.xml"
+          $report = [xml](Get-Content screenshots/store-check.xml)
+          $report.SelectNodes("//TEST") | ForEach-Object {
+            "$($_.RESULT.InnerText.Trim())  $($_.NAME)"
+            $_.SelectNodes("MESSAGES/MESSAGE") | ForEach-Object { "    $($_.TEXT)" }
+          }
+          "Overall: $($report.REPORT.OVERALL_RESULT)"
 
       - name: Keep the screenshots
         if: always() && github.event.action != 'closed'
@@ -103,12 +157,13 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          tag_name: v0.1.${{ github.run_number }}
-          name: Project Thread v0.1.${{ github.run_number }}
-          body: "Windows installers for the merge of PR #${{ github.event.pull_request.number }}."
+          tag_name: v1.0.${{ github.run_number }}
+          name: Notecluster v1.0.${{ github.run_number }}
+          body: "Windows installers for the merge of PR #${{ github.event.pull_request.number }}. The .msix file is for the Microsoft Store, and only installs from there."
           generate_release_notes: true
           make_latest: true
           files: |
             src-tauri/target/release/bundle/msi/*.msi
             src-tauri/target/release/bundle/nsis/*.exe
+            notecluster-store/*.msix
           fail_on_unmatched_files: true

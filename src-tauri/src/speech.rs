@@ -341,13 +341,13 @@ mod tests {
         assert_eq!(spoken("ler"), "ler");
     }
 
-    /// Point PROJECT_THREAD_SPEECH at the model's folder and ORT_DYLIB_PATH at ONNX Runtime.
+    /// Point NOTECLUSTER_SPEECH at the model's folder and ORT_DYLIB_PATH at ONNX Runtime.
     #[test]
     #[ignore = "needs the speech model"]
     fn writes_down_what_was_said_in_both_languages() {
         let path = |name| std::env::var_os(name).unwrap_or_else(|| panic!("set {name}"));
         let mut speech =
-            Speech::load(path("PROJECT_THREAD_SPEECH").as_ref(), path("ORT_DYLIB_PATH").as_ref())
+            Speech::load(path("NOTECLUSTER_SPEECH").as_ref(), path("ORT_DYLIB_PATH").as_ref())
                 .unwrap();
         let voice = Path::new(env!("CARGO_MANIFEST_DIR")).join("voice");
         // One after the other, because nothing of the first may be left in the second.

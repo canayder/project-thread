@@ -14,7 +14,7 @@ pub type Samples = Receiver<Result<Vec<f32>, String>>;
 
 /// Names a WAV file to hear instead of the microphone, for trying the app out on a computer that
 /// has none.
-const PRETEND: &str = "PROJECT_THREAD_MICROPHONE";
+const PRETEND: &str = "NOTECLUSTER_MICROPHONE";
 
 /// People let go of the button while they still say the last word.
 const LAST_WORD: Duration = Duration::from_millis(300);

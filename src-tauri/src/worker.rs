@@ -5,10 +5,10 @@
 
 use crate::meaning::{Meaning, Model};
 use crate::notes::Reason;
-use crate::{arrange, links, model_files, notes, AppState};
+use crate::{arrange, links, model_files, notes, store, AppState};
 use rusqlite::Connection;
 use std::error::Error;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::Mutex;
@@ -184,21 +184,36 @@ impl Files {
 }
 
 pub fn start(app: &AppHandle, wakes: Receiver<()>, files: Files) {
-    let folder = files.model.clone();
+    let (folder, speech) = (files.model.clone(), files.speech.clone());
     let handle = app.clone();
     thread::spawn(move || {
         while !handle.state::<AppState>().page_ready.load(Ordering::Relaxed) {
             thread::sleep(Duration::from_secs(1));
         }
         thread::sleep(AFTER_OPENING);
+        if store::packaged() {
+            bring_models(&handle, &[(&model_files::MEANING, &folder), (&model_files::SPEECH, &speech)]);
+        }
         fetch_model(&handle, &folder);
     });
     let handle = app.clone();
     thread::spawn(move || work(&handle, &wakes, &files));
 }
 
+/// Takes over the models that the directly installed app has.
+fn bring_models(app: &AppHandle, models: &[(&model_files::Model, &Path)]) {
+    let Ok(local) = app.path().local_data_dir() else { return };
+    for (model, folder) in models {
+        let from = local.join(store::INSTALLED).join(model.folder);
+        if let Err(error) = store::bring_model(model, &from, folder) {
+            // It is downloaded instead.
+            eprintln!("Could not take over a model: {error}");
+        }
+    }
+}
+
 /// Tries until it works, because the computer may be offline for a while.
-fn fetch_model(app: &AppHandle, folder: &std::path::Path) {
+fn fetch_model(app: &AppHandle, folder: &Path) {
     let mut wait = Duration::from_secs(60);
     while let Err(error) = model_files::MEANING.fetch(folder, |_| ()) {
         eprintln!("Could not fetch the language model: {error}");

@@ -8,6 +8,14 @@
       "windows/msvcp140_1.dll": "msvcp140_1.dll",
       "windows/vcruntime140.dll": "vcruntime140.dll",
       "windows/vcruntime140_1.dll": "vcruntime140_1.dll"
+    },
+    "windows": {
+      "nsis": {
+        "installerHooks": "installer.nsh"
+      },
+      "wix": {
+        "upgradeCode": "ff37d1a9-a7ee-527e-84f4-6a1e1df660e7"
+      }
     }
   }
 }
