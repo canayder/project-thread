@@ -22,6 +22,7 @@ user32.GetForegroundWindow.restype = ctypes.c_void_p
 user32.IsWindowVisible.argtypes = [ctypes.c_void_p]
 
 CTRL, SHIFT, ESCAPE, SPACE, MINUS, N, P, ENTER = 0x11, 0x10, 0x1B, 0x20, 0xBD, 0x4E, 0x50, 0x0D
+ZERO = 0x30
 READ_PAGES = "SELECT count(*) FROM links WHERE title LIKE '%Tulip%'"
 DATABASE = Path(os.environ["APPDATA"], "com.projectthread.desktop", "project-thread.sqlite")
 
@@ -168,15 +169,107 @@ def place():
     return frame
 
 
-def drag(x, y, across):
-    user32.SetCursorPos(x, y)
+def drag(start, end, picture):
+    user32.SetCursorPos(*start)
     time.sleep(0.3)
     user32.mouse_event(2, 0, 0, 0, 0)
-    for step in range(1, across + 1):
-        user32.SetCursorPos(x + step, y)
-        time.sleep(0.01)
-    screenshot("transparency slider")
+    steps = max(abs(end[0] - start[0]), abs(end[1] - start[1]), 1)
+    for step in range(1, steps + 1):
+        user32.SetCursorPos(
+            *(round(a + (b - a) * step / steps) for a, b in zip(start, end))
+        )
+        time.sleep(0.005)
+    screenshot(picture)
     user32.mouse_event(4, 0, 0, 0, 0)
+
+
+def click(spot):
+    user32.SetCursorPos(*spot)
+    time.sleep(0.3)
+    user32.mouse_event(2, 0, 0, 0, 0)
+    user32.mouse_event(4, 0, 0, 0, 0)
+    time.sleep(0.3)
+
+
+def spread():
+    """Shows every note on the canvas, and returns their places and where a place is on screen."""
+    press(ZERO)
+    time.sleep(1)
+    connection = sqlite3.connect(DATABASE)
+    query = "SELECT note_id, group_id, x, y FROM places"
+    places = {note: (group, x, y) for note, group, x, y in connection.execute(query)}
+    connection.close()
+    # The same sums as `fit` in src/scene.ts.
+    across = [x for _, x, _ in places.values()]
+    down = [y for _, _, y in places.values()]
+    left, right, top, bottom = min(across) - 120, max(across) + 120, min(down) - 80, max(down) + 80
+    frame = place()
+    width, height = frame.right - frame.left, frame.bottom - frame.top
+    scale = min((width - 80) / (right - left), (height - 150) / (bottom - top), 1)
+
+    def on_screen(x, y):
+        return (
+            round(frame.left + width / 2 + (x - (left + right) / 2) * scale),
+            round(frame.top + height / 2 + (y - (top + bottom) / 2) * scale),
+        )
+
+    return places, on_screen
+
+
+def group_of(note):
+    return number(f"SELECT ifnull(max(group_id), 0) FROM places WHERE note_id = {note}")
+
+
+SPACE_NOTES = ["hello uranus", "hello mars", "planets", "space", "nasa moon missions"]
+TEST_NOTES = ["this is a test note.", "test note again", "i am testing this."]
+
+
+def groups_by_hand():
+    """Two subjects get a group each, and the mouse can rename a group and move a note."""
+    first = number("SELECT max(id) FROM notes") + 1
+    for text in SPACE_NOTES + TEST_NOTES:
+        press(CTRL, N)
+        time.sleep(0.2)
+        write(text)
+        time.sleep(0.8)
+    space = range(first, first + len(SPACE_NOTES))
+    tests = range(space.stop, space.stop + len(TEST_NOTES))
+    press(CTRL, MINUS)
+
+    def apart():
+        groups = [{group_of(note) for note in notes} for notes in (space, tests)]
+        return all(len(group) == 1 and 0 not in group for group in groups) and groups[0] != groups[1]
+
+    wait("space and test notes get a group each", apart, seconds=40)
+    time.sleep(1)
+    screenshot("canvas with several groups")
+
+    places, on_screen = spread()
+    group = group_of(space[0])
+    members = [(x, y) for other, x, y in places.values() if other == group]
+    middle = (min(x for x, _ in members) + max(x for x, _ in members)) / 2
+    x, y = on_screen(middle, min(y for _, y in members) - 80 - 24)
+    click((x, y - 14))
+    write("my planets")
+    screenshot("renaming a group")
+    press(ENTER)
+    named = f"SELECT count(*) FROM groups WHERE id = {group} AND title = 'my planets'"
+    wait("group renamed with the mouse", lambda: number(named) == 1)
+
+    places, on_screen = spread()
+    moved, target = tests[0], places[space[0]]
+    drag(on_screen(*places[moved][1:]), on_screen(*target[1:]), "moving a note")
+    wait("note moved to another group", lambda: group_of(moved) == group)
+    time.sleep(0.5)
+
+    places, on_screen = spread()
+    # The corner is empty while the view shows every note, and not so close that the view moves.
+    frame = place()
+    drag(on_screen(*places[moved][1:]), (frame.left + 45, frame.bottom - 45), "to an empty space")
+    known = {other for other, _, _ in places.values()}
+    wait("note moved to a group of its own", lambda: group_of(moved) not in known | {0})
+    time.sleep(1)
+    screenshot("canvas arranged by hand")
 
 
 def pin_and_transparency():
@@ -290,6 +383,7 @@ def main():
     wait("the link joins the group", lambda: placed() == 5)
     time.sleep(1)
     screenshot("canvas with a link")
+    groups_by_hand()
     press(ESCAPE)
     time.sleep(0.5)
     press(ESCAPE)
@@ -304,7 +398,8 @@ def main():
     wait("Ctrl+P pins the window", lambda: number(pinned) == 1)
     # The icon is third from the right, and its slider is 96 wide for 70%.
     frame = place()
-    drag(frame.right - 110, frame.top + 18, 69)
+    icon = (frame.right - 110, frame.top + 18)
+    drag(icon, (icon[0] + 69, icon[1]), "transparency slider")
     chosen = "SELECT ifnull(max(value), 0) FROM settings WHERE key = 'transparency'"
     wait("transparency set in one drag", lambda: 48 <= int(number(chosen)) <= 52)
     app.kill()

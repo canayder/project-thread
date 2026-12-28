@@ -31,6 +31,9 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
+      - name: Test the page
+        run: npm test
+
       - name: Get the files that run the language model
         run: python scripts/get_onnxruntime.py
 

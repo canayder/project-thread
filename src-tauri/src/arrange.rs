@@ -69,6 +69,7 @@ struct About<'a> {
     turkish: bool,
 }
 
+#[cfg_attr(test, derive(Clone))]
 pub struct Item {
     pub id: i64,
     pub content: String,
@@ -558,66 +559,22 @@ pub fn arrange(items: &[Item], by_meaning: bool) -> Arrangement {
         }
     }
 
-    // A note joins the group nearest to it, which may be the only one. Once there are enough notes
-    // about something else in a group, they can leave together.
-    let mut strays: HashSet<usize> = HashSet::new();
-    if by_meaning {
-        let mut whole: HashMap<i64, Vec<usize>> = HashMap::new();
-        for (group, notes) in &members {
-            if let Some(group) = group {
-                whole.entry(*group).or_default().extend(notes);
-            }
-        }
-        for (note, group) in &joining {
-            if let Some(group) = group {
-                whole.entry(*group).or_default().push(*note);
-            }
-        }
-        for mut notes in whole.into_values() {
-            // Until all of its notes have been read, there is no telling which ones don't fit.
-            let unknown = |note: &usize| about[*note].meaning.is_none();
-            if notes.iter().any(|note| items[*note].in_named_group || unknown(note)) {
-                continue;
-            }
-            notes.sort_unstable();
-            let leaving = strays_in(&notes, &about);
-            strays.extend(leaving.into_iter().filter(|note| !items[*note].by_hand));
-        }
-    }
-    let mut free: Vec<usize> = loose.iter().chain(&strays).copied().collect();
-    free.sort_unstable();
-
-    // The rest may form new groups among themselves.
+    // The rest may form new groups among themselves, or else join the nearest group.
     let mut next_group = items
         .iter()
         .filter_map(|item| item.place?.group)
         .max()
         .unwrap_or(0);
     let mut new_groups: Vec<(i64, usize)> = Vec::new();
-    for found in cluster(&free, &about, by_meaning) {
+    let mut grouped: HashSet<usize> = HashSet::new();
+    for found in cluster(&loose, &about, by_meaning) {
         next_group += 1;
         let topic = topics.entry(next_group).or_default();
         found.iter().for_each(|note| topic.add(about[*note]));
         new_groups.push((next_group, found.len()));
-        let leaving: HashSet<usize> =
-            found.iter().copied().filter(|note| strays.contains(note)).collect();
-        if !leaving.is_empty() {
-            members.values_mut().for_each(|notes| notes.retain(|note| !leaving.contains(note)));
-            joining.retain(|(note, _)| !leaving.contains(note));
-        }
+        grouped.extend(&found);
         joining.extend(found.into_iter().map(|note| (note, Some(next_group))));
     }
-    if !strays.is_empty() {
-        // What is left of the groups that notes went away from.
-        topics.clear();
-        let staying = members.iter().flat_map(|(group, notes)| notes.iter().map(|note| (*note, *group)));
-        for (note, group) in staying.chain(joining.iter().copied()) {
-            if let Some(group) = group {
-                topics.entry(group).or_default().add(about[note]);
-            }
-        }
-    }
-    let grouped: HashSet<usize> = joining.iter().map(|(note, _)| *note).collect();
     let leftover: Vec<(usize, Option<i64>)> = loose
         .into_iter()
         .filter(|note| !grouped.contains(note))
@@ -628,6 +585,48 @@ pub fn arrange(items: &[Item], by_meaning: bool) -> Arrangement {
             topics.entry(group).or_default().add(about[note]);
         }
         joining.push((note, group));
+    }
+
+    // The nearest group may be the only one. Once there are enough notes about something else in a
+    // group, they leave it together.
+    if by_meaning {
+        let mut whole: HashMap<i64, Vec<usize>> = HashMap::new();
+        let mut free: Vec<usize> = Vec::new();
+        let kept = members.iter().flat_map(|(group, notes)| notes.iter().map(|note| (*note, *group)));
+        for (note, group) in kept.chain(joining.iter().copied()) {
+            match group {
+                Some(group) => whole.entry(group).or_default().push(note),
+                None if about[note].meaning.is_some() && !items[note].by_hand => free.push(note),
+                None => {}
+            }
+        }
+        for notes in whole.values_mut() {
+            // Until all of its notes have been read, there is no telling which ones don't fit.
+            let unknown = |note: &usize| about[*note].meaning.is_none();
+            if notes.iter().any(|note| items[*note].in_named_group || unknown(note)) {
+                continue;
+            }
+            notes.sort_unstable();
+            let strays = strays_in(notes, &about);
+            free.extend(strays.into_iter().filter(|note| !items[*note].by_hand));
+        }
+        free.sort_unstable();
+        for found in cluster(&free, &about, true) {
+            next_group += 1;
+            new_groups.push((next_group, found.len()));
+            let found: HashSet<usize> = found.into_iter().collect();
+            members.values_mut().for_each(|notes| notes.retain(|note| !found.contains(note)));
+            joining.retain(|(note, _)| !found.contains(note));
+            joining.extend(found.into_iter().map(|note| (note, Some(next_group))));
+        }
+        // What the groups are about now that notes have left them.
+        topics.clear();
+        let staying = members.iter().flat_map(|(group, notes)| notes.iter().map(|note| (*note, *group)));
+        for (note, group) in staying.chain(joining.iter().copied()) {
+            if let Some(group) = group {
+                topics.entry(group).or_default().add(about[note]);
+            }
+        }
     }
     // Loose notes that stay loose stay where they are.
     joining.retain(|(note, group)| {
@@ -842,11 +841,11 @@ mod tests {
         notes
     }
 
-    /// Arranges notes the way they are written: one at a time.
-    fn one_by_one(notes: Vec<Item>) -> Vec<Item> {
+    /// Arranges notes while they are written, so many at a time.
+    fn arrive(notes: &[Item], at_a_time: usize) -> Vec<Item> {
         let mut written = Vec::new();
-        for note in notes {
-            written.push(note);
+        for some in notes.chunks(at_a_time) {
+            written.extend_from_slice(some);
             let arrangement = arrange(&written, true);
             apply(&mut written, &arrangement);
         }
@@ -860,10 +859,14 @@ mod tests {
 
     #[test]
     fn a_second_subject_leaves_a_group_once_it_has_enough_notes() {
-        let notes = one_by_one(mixed());
-        assert_ne!(group(&notes, 0), group(&notes, 3));
-        assert!((1..3).all(|index| group(&notes, index) == group(&notes, 0)));
-        assert!((4..7).all(|index| group(&notes, index) == group(&notes, 3)));
+        // Someone may write several notes before the canvas is arranged again.
+        for at_a_time in 1..=7 {
+            let notes = arrive(&mixed(), at_a_time);
+            let groups: Vec<_> = (0..7).map(|index| group(&notes, index)).collect();
+            assert_ne!(groups[0], groups[3], "{at_a_time} at a time");
+            assert_eq!(groups[..3], [groups[0]; 3], "{at_a_time} at a time");
+            assert_eq!(groups[3..], [groups[3]; 4], "{at_a_time} at a time");
+        }
     }
 
     #[test]

@@ -1,0 +1,200 @@
+import { test as base, expect, type Page } from "@playwright/test";
+import { buildScene, fit, type Camera, type Card, type Group, type Scene } from "../src/scene";
+
+export { expect };
+
+type Call = { command: string; details: Record<string, unknown> };
+type Setup = {
+  cards?: Card[];
+  titles?: Record<string, string>;
+  start?: { note?: number | null; pinned?: boolean; transparency?: number };
+};
+
+/** What the page sees of the app: the notes, the answers it gave, and the text on the canvas. */
+declare global {
+  interface Window {
+    app: {
+      cards: Card[];
+      titles: Record<string, string>;
+      calls: Call[];
+      drawn: string[];
+      failing: string | null;
+    };
+  }
+}
+
+/** Two groups side by side, and a loose note below them. */
+export const NOTES: Required<Pick<Setup, "cards" | "titles">> = {
+  cards: [
+    { id: 1, text: "hello mars", group: 1, x: 0, y: 0 },
+    { id: 2, text: "planets", group: 1, x: 264, y: 0 },
+    { id: 3, text: "space", group: 1, x: 0, y: 184 },
+    { id: 4, text: "test note", group: 2, x: 1056, y: 0 },
+    { id: 5, text: "testing", group: 2, x: 1320, y: 0 },
+    { id: 6, text: "dentist", group: null, x: 0, y: 920 },
+  ],
+  titles: { 1: "Space", 2: "Tests" },
+};
+
+/** Stands in for the Rust side. It keeps notes and places, and does no grouping of its own. */
+function pretend({ cards = [], titles = {}, start = {} }: Setup) {
+  const app = { cards, titles, calls: [] as Call[], drawn: [] as string[], failing: null };
+  window.app = app;
+  let next = Math.max(0, ...cards.map((card) => card.id)) + 1;
+  const canvas = () => structuredClone({ cards: app.cards, titles: app.titles });
+  const answers: Record<string, (details: any) => unknown> = {
+    page_ready: () => ({ note: null, pinned: false, taken: null, transparency: 0, ...start }),
+    save_note: ({ id }) => id ?? next++,
+    read_note: ({ id }) => {
+      const card = app.cards.find((other) => other.id === id);
+      return card ? { id, content: card.text } : null;
+    },
+    matching_notes: () => [],
+    reminders_of: () => [],
+    canvas,
+    move_notes: ({ ids, target, x, y }) => {
+      const group =
+        target === "loose"
+          ? null
+          : target === "new"
+            ? Math.max(...app.cards.map((card) => card.group ?? 0)) + 1
+            : target.group;
+      ids.forEach((id: number, index: number) => {
+        const card = app.cards.find((other) => other.id === id)!;
+        Object.assign(card, { group, x: x + 264 * index, y });
+      });
+      if (group !== null) app.titles[group] ??= "Made by hand";
+      return canvas();
+    },
+    rename_group: ({ id, title }) => {
+      app.titles[id] = title || "Automatic";
+      return canvas();
+    },
+  };
+  Object.assign(window, {
+    __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
+    __TAURI_INTERNALS__: {
+      transformCallback: () => 1,
+      invoke: async (command: string, details: Record<string, unknown>) => {
+        if (!command.startsWith("plugin:")) app.calls.push({ command, details });
+        if (command === app.failing) throw "The disk is full.";
+        return answers[command]?.(details) ?? null;
+      },
+    },
+  });
+
+  // Every frame starts by painting the background, so this is the text of the last one.
+  const { fillRect, fillText } = CanvasRenderingContext2D.prototype;
+  CanvasRenderingContext2D.prototype.fillRect = function (...area) {
+    app.drawn = [];
+    fillRect.apply(this, area);
+  };
+  CanvasRenderingContext2D.prototype.fillText = function (...text) {
+    app.drawn.push(text[0]);
+    fillText.apply(this, text);
+  };
+}
+
+type Point = { x: number; y: number };
+
+export class App {
+  constructor(readonly page: Page) {}
+
+  get editor() {
+    return this.page.getByRole("textbox", { name: "Note", exact: true });
+  }
+
+  get canvas() {
+    return this.page.locator("canvas");
+  }
+
+  get titleBox() {
+    return this.page.getByRole("textbox", { name: "Cluster title" });
+  }
+
+  async open(setup: Setup = {}) {
+    await this.page.addInitScript(pretend, setup);
+    await this.page.goto("/");
+    await expect(this.editor).toBeFocused();
+  }
+
+  /** Opens the canvas, which then shows every note. */
+  async openCanvas(setup: Setup = NOTES) {
+    await this.open(setup);
+    await this.page.keyboard.press("Control+-");
+    await expect(this.canvas).toBeFocused();
+    await this.settle();
+  }
+
+  /** Waits until the canvas has drawn what it was last told. */
+  async settle() {
+    await this.page.evaluate(
+      () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))),
+    );
+  }
+
+  /** What the page asked for, for one command. */
+  async calls(command: string) {
+    const calls = await this.page.evaluate(() => window.app.calls);
+    return calls.filter((call) => call.command === command).map((call) => call.details);
+  }
+
+  drawn() {
+    return this.page.evaluate(() => window.app.drawn);
+  }
+
+  private async view(): Promise<{ scene: Scene; camera: Camera; width: number; height: number }> {
+    const { width, height } = this.page.viewportSize()!;
+    const { cards, titles } = await this.page.evaluate(() => window.app);
+    const scene = buildScene({ cards, titles });
+    return { scene, camera: fit(scene.groups, width, height), width, height };
+  }
+
+  /** Where a point on the canvas is in the window, while the canvas shows every note. */
+  async at(point: Point): Promise<Point> {
+    const { camera, width, height } = await this.view();
+    return {
+      x: (point.x - camera.x) * camera.scale + width / 2,
+      y: (point.y - camera.y) * camera.scale + height / 2,
+    };
+  }
+
+  async card(id: number): Promise<Point> {
+    const { scene } = await this.view();
+    return this.at(scene.cards.find((card) => card.id === id)!);
+  }
+
+  async title(id: number | null): Promise<Point> {
+    const { scene } = await this.view();
+    const group = scene.groups.find((other: Group) => other.id === id)!;
+    const { x, y } = await this.at({ x: (group.left + group.right) / 2, y: group.top - 24 });
+    return { x, y: y - 14 };
+  }
+
+  async click({ x, y }: Point) {
+    await this.page.mouse.click(x, y);
+    await this.settle();
+  }
+
+  async hold(from: Point, to: Point) {
+    await this.page.mouse.move(from.x, from.y);
+    await this.page.mouse.down();
+    await this.page.mouse.move(to.x, to.y, { steps: 8 });
+  }
+
+  async drag(from: Point, to: Point) {
+    await this.hold(from, to);
+    await this.page.mouse.up();
+    await this.settle();
+  }
+}
+
+/** Any error on the page fails the test. */
+export const test = base.extend<{ app: App }>({
+  app: async ({ page }, use) => {
+    const errors: string[] = [];
+    page.on("pageerror", (error) => errors.push(String(error)));
+    await use(new App(page));
+    expect(errors).toEqual([]);
+  },
+});

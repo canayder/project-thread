@@ -903,6 +903,68 @@ mod tests {
     }
 
     #[test]
+    fn upgrading_splits_a_group_that_was_mixed_before() -> TestResult {
+        let connection =
+            notebook(&["Space", "Sun", "Stars", "Saturn", "Test", "Trial", "Try"])?;
+        read_all(&connection)?;
+        // Everything in one group, the way versions before 7 left it.
+        connection.execute_batch(
+            "INSERT INTO places (note_id, group_id, x, y, seen_at)
+             SELECT id, 1, 264 * id, 0, modified_at FROM notes;
+             INSERT INTO groups (id, title) VALUES (1, 'Study');
+             ALTER TABLE places DROP COLUMN by_hand;
+             ALTER TABLE groups DROP COLUMN by_hand;
+             PRAGMA user_version = 6;",
+        )?;
+        set_setting(&connection, "grouped_by", model_files::VERSION)?;
+        initialize(&connection)?;
+        arrange(&connection, Reason::Changes)?;
+        let Canvas { cards, titles } = canvas(&connection)?;
+        let groups: Vec<_> = cards.iter().map(|card| card.group).collect();
+        assert_eq!(groups[..4], [Some(1); 4]);
+        assert!(groups[4].is_some_and(|group| group != 1));
+        assert_eq!(groups[4..], [groups[4]; 3]);
+        assert_eq!(titles.len(), 2);
+        // The notes that stay did not move, and nothing is left to do.
+        assert!(cards[..4].iter().all(|card| (card.x, card.y) == (264.0 * card.id as f64, 0.0)));
+        assert!(to_arrange(&connection, Reason::Changes)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_note_joins_a_named_group_and_leaves_its_name() -> TestResult {
+        let connection = notebook(&["Garden fence", "Garden plants", "Garden hedge"])?;
+        arrange(&connection, Reason::Changes)?;
+        rename_group(&connection, 1, "Outside")?;
+        save(&connection, None, "Garden shed")?;
+        arrange(&connection, Reason::Changes)?;
+        let Canvas { cards, titles } = canvas(&connection)?;
+        assert!(cards.iter().all(|card| card.group == Some(1)));
+        assert_eq!(titles, HashMap::from([(1, "Outside".to_string())]));
+        Ok(())
+    }
+
+    #[test]
+    fn a_name_comes_back_with_a_restored_note() -> TestResult {
+        let connection = notebook(&["Garden fence", "Dentist"])?;
+        arrange(&connection, Reason::Changes)?;
+        move_notes(&connection, &[1], Target::New, (0.0, 0.0))?;
+        arrange(&connection, Reason::ByHand)?;
+        rename_group(&connection, 1, "Outside")?;
+        delete(&connection, 1)?;
+        arrange(&connection, Reason::ByHand)?;
+        restore(&connection, 1)?;
+        arrange(&connection, Reason::ByHand)?;
+        assert_eq!(canvas(&connection)?.titles[&1], "Outside");
+        // Once the note is gone for good, so is the group.
+        delete(&connection, 1)?;
+        purge_deleted(&connection)?;
+        arrange(&connection, Reason::ByHand)?;
+        assert!(canvas(&connection)?.titles.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn groups_by_meaning_once_every_note_has_one() -> TestResult {
         let connection = notebook(&["Ax", "Bee", "Apple", "Ant"])?;
         use_model(&connection)?;
