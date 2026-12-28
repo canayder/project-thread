@@ -8,6 +8,8 @@ import { editFor, hintFor, type Edit } from "./lists";
 import type { CanvasData } from "./scene";
 import { shortcutFrom } from "./shortcut";
 import Transparency from "./Transparency";
+import { fit, useVoice } from "./voice";
+import VoiceLine from "./VoiceLine";
 
 type Note = { id: number; content: string };
 
@@ -48,6 +50,8 @@ export default function App() {
   const [error, setError] = useState("");
   const [canvas, setCanvas] = useState<CanvasData | null>(null);
   const openingCanvas = useRef(false);
+  const onCanvas = useRef(false);
+  onCanvas.current = canvas !== null;
 
   /** Runs one change at a time, so a page's first save finishes before anything else needs its id. */
   const inOrder = useCallback(<T,>(action: () => Promise<T>): Promise<T> => {
@@ -87,7 +91,37 @@ export default function App() {
     }
   }, []);
 
+  /** Writes what someone said where the caret is, or at the end of a page that has been left. */
+  const write = useCallback(
+    (said: Page, words: string) => {
+      const { current } = page;
+      const here = said === current || (said.id !== null && said.id === current.id);
+      const element = editor.current;
+      if (here && element && !onCanvas.current) {
+        const { selectionStart: from, selectionEnd: to, value } = element;
+        const { insert, caret } = fit(value.slice(0, from), words, value.slice(to));
+        if (!insert) return;
+        type(element, { from, to, insert });
+        if (caret < insert.length) element.setSelectionRange(from + caret, from + caret);
+        // Typing scrolls along by itself, but this doesn't.
+        if (to === value.length) element.scrollTop = element.scrollHeight;
+        return;
+      }
+      const target = here ? current : said;
+      target.text += fit(target.text, words, "").insert;
+      if (here) setText(target.text);
+      void attempt(() => save(target));
+    },
+    [attempt, save],
+  );
+  const voice = useVoice(
+    useCallback(() => page.current, []),
+    write,
+  );
+  const { discard, leave, press, release, settle } = voice;
+
   const open = useCallback((next: Page) => {
+    if (next !== page.current) leave();
     // Catches anything typed while the last save was finishing.
     void attempt(() => save(page.current));
     page.current = next;
@@ -107,7 +141,7 @@ export default function App() {
     element.focus();
     element.setSelectionRange(next.text.length, next.text.length);
     element.scrollTop = element.scrollHeight;
-  }, [attempt, save, showReminders]);
+  }, [attempt, leave, save, showReminders]);
 
   const putAway = useCallback(
     () =>
@@ -145,6 +179,7 @@ export default function App() {
   const zoomOut = useCallback(async () => {
     if (openingCanvas.current) return;
     openingCanvas.current = true;
+    leave();
     await attempt(async () => {
       const from = page.current;
       await save(from);
@@ -153,7 +188,7 @@ export default function App() {
       if (page.current === from) setCanvas(notes);
     });
     openingCanvas.current = false;
-  }, [attempt, save]);
+  }, [attempt, leave, save]);
 
   const openNote = useCallback(
     (id: number) => switchTo(() => invoke("read_note", { id })),
@@ -219,13 +254,15 @@ export default function App() {
         const target = page.current;
         const { id } = target;
         if (id === null || !target.text.trim()) return;
+        // Words still on their way would bring the note back.
+        discard();
         await invoke("delete_note", { id });
         // Nothing left to save, or leaving the page would bring the note back.
         target.saved = target.text;
         open(blankPage());
         setDeletedId(id);
       }),
-    [attempt, open, save],
+    [attempt, discard, open, save],
   );
 
   const undoDelete = useCallback(
@@ -265,13 +302,14 @@ export default function App() {
       }),
       listen("quit", () =>
         attempt(async () => {
+          await settle();
           await save(page.current);
           await invoke("quit");
         }),
       ),
     ];
     return () => listeners.forEach((listener) => void listener.then((stop) => stop()));
-  }, [attempt, newNote, openNote, putAway, save, showReminders]);
+  }, [attempt, newNote, openNote, putAway, save, settle, showReminders]);
 
   useEffect(() => {
     if (!canvas) return;
@@ -312,15 +350,24 @@ export default function App() {
       if (event.deltaY > 0) void zoomOut();
     };
     window.addEventListener("wheel", onWheel, { passive: false });
-    const saveNow = () => void attempt(() => save(page.current));
+    const onBlur = () => {
+      // Letting go of the keys goes unseen from here on.
+      release();
+      void attempt(() => save(page.current));
+    };
+    const onKeyUp = ({ key }: KeyboardEvent) => {
+      if (key === "Control" || key.toLowerCase() === "m") release();
+    };
     window.addEventListener("focus", focusEditor);
-    window.addEventListener("blur", saveNow);
+    window.addEventListener("blur", onBlur);
+    window.addEventListener("keyup", onKeyUp);
     return () => {
       window.removeEventListener("wheel", onWheel);
       window.removeEventListener("focus", focusEditor);
-      window.removeEventListener("blur", saveNow);
+      window.removeEventListener("blur", onBlur);
+      window.removeEventListener("keyup", onKeyUp);
     };
-  }, [attempt, canvas, save, zoomOut]);
+  }, [attempt, canvas, release, save, zoomOut]);
 
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
@@ -375,6 +422,7 @@ export default function App() {
       if (event.key === "-") return handle(zoomOut);
       if (key === "n") return handle(newNote);
       if (key === "d") return handle(deleteNote);
+      if (key === "m") return handle(() => event.repeat || press());
       if (key === "z" && deletedId !== null && !text) {
         return handle(() => undoDelete(deletedId));
       }
@@ -382,7 +430,7 @@ export default function App() {
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [asking, canvas, deleteNote, deletedId, matches, newNote, open, pin, putAway, switchTo, text, undoDelete, zoomOut]);
+  }, [asking, canvas, deleteNote, deletedId, matches, newNote, open, pin, press, putAway, switchTo, text, undoDelete, zoomOut]);
 
   return (
     <main
@@ -468,6 +516,34 @@ export default function App() {
             <path d="M6 1v10M1 6h10" stroke="currentColor" strokeLinecap="round" />
           </svg>
         </button>
+        {!canvas && (
+          <button
+            aria-label="Talk"
+            aria-pressed={["starting", "listening"].includes(voice.state.is)}
+            className="talk"
+            onLostPointerCapture={release}
+            // Keeps the caret in the note.
+            onMouseDown={(event) => event.preventDefault()}
+            onPointerDown={(event) => {
+              if (event.button !== 0) return;
+              event.currentTarget.setPointerCapture(event.pointerId);
+              press();
+            }}
+            tabIndex={-1}
+            title="Talk (hold, or Ctrl+M)"
+            type="button"
+          >
+            <svg aria-hidden="true" height="14" viewBox="0 0 14 14" width="14">
+              <rect fill="currentColor" height="7" rx="2" width="4" x="5" y="1" />
+              <path
+                d="M3 6.5a4 4 0 0 0 8 0M7 10.5v2.5"
+                fill="none"
+                stroke="currentColor"
+                strokeLinecap="round"
+              />
+            </svg>
+          </button>
+        )}
       </div>
 
       <textarea
@@ -516,6 +592,7 @@ export default function App() {
           </button>
         ) : (
           <>
+            <VoiceLine onFetch={press} state={voice.state} />
             {reminders.map(({ id, text }) => (
               <p className="reminder" key={id}>
                 {text}

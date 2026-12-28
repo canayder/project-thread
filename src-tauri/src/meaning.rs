@@ -12,7 +12,7 @@ use std::error::Error;
 use std::fs;
 use std::ops::Range;
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 /// How many of the model's 768 numbers are kept. It is made so that the first ones matter most.
 pub const SIZE: usize = 512;
@@ -98,6 +98,18 @@ pub fn label(meaning: &[f32]) -> (&'static str, &'static str, f32) {
     (english, turkish, alike)
 }
 
+/// Starts ONNX Runtime the first time a model needs it.
+pub fn environment(library: &Path) -> Fallible<&'static Environment> {
+    static ENVIRONMENT: OnceLock<Environment> = OnceLock::new();
+    static STARTING: Mutex<()> = Mutex::new(());
+    let _starting = STARTING.lock().map_err(|error| error.to_string())?;
+    if let Some(environment) = ENVIRONMENT.get() {
+        return Ok(environment);
+    }
+    let environment = ort::init_from(library)?.with_telemetry(false).build()?;
+    Ok(ENVIRONMENT.get_or_init(|| environment))
+}
+
 pub struct Model {
     session: Session,
     pieces: Pieces,
@@ -106,14 +118,7 @@ pub struct Model {
 impl Model {
     /// `library` is ONNX Runtime, which runs the model.
     pub fn load(folder: &Path, library: &Path) -> Fallible<Model> {
-        static ENVIRONMENT: OnceLock<Environment> = OnceLock::new();
-        let environment = match ENVIRONMENT.get() {
-            Some(environment) => environment,
-            None => {
-                let environment = ort::init_from(library)?.with_telemetry(false).build()?;
-                ENVIRONMENT.get_or_init(|| environment)
-            }
-        };
+        let environment = environment(library)?;
         // Two threads leave the rest of the computer to whatever else is going on.
         let session = Session::builder(environment)?
             .with_intra_threads(2)

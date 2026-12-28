@@ -156,10 +156,13 @@ fn arrange(connection: &Connection, reason: Reason) -> rusqlite::Result<bool> {
     Ok(true)
 }
 
+#[derive(Clone)]
 pub struct Files {
-    /// The folder that holds the model.
+    /// The folder that holds the model that says what notes are about.
     pub model: PathBuf,
-    /// ONNX Runtime, which runs the model.
+    /// The folder for the model that turns speech into text.
+    pub speech: PathBuf,
+    /// ONNX Runtime, which runs the models.
     pub library: PathBuf,
 }
 
@@ -171,7 +174,12 @@ impl Files {
             // Only for trying the app out while working on it.
             std::env::var_os("ORT_DYLIB_PATH").unwrap_or_default().into()
         };
-        Ok(Files { model: app.path().app_local_data_dir()?.join(model_files::VERSION), library })
+        let models = app.path().app_local_data_dir()?;
+        Ok(Files {
+            model: models.join(model_files::MEANING.folder),
+            speech: models.join(model_files::SPEECH.folder),
+            library,
+        })
     }
 }
 
@@ -192,7 +200,7 @@ pub fn start(app: &AppHandle, wakes: Receiver<()>, files: Files) {
 /// Tries until it works, because the computer may be offline for a while.
 fn fetch_model(app: &AppHandle, folder: &std::path::Path) {
     let mut wait = Duration::from_secs(60);
-    while let Err(error) = model_files::fetch(folder) {
+    while let Err(error) = model_files::MEANING.fetch(folder, |_| ()) {
         eprintln!("Could not fetch the language model: {error}");
         thread::sleep(wait);
         wait = (wait * 2).min(Duration::from_secs(3600));
@@ -261,7 +269,7 @@ fn work(app: &AppHandle, wakes: &Receiver<()>, files: &Files) {
             eprintln!("Could not look for links: {error}");
         }
         let mut all_read = false;
-        if works && model_files::ready(&files.model) {
+        if works && model_files::MEANING.ready(&files.model) {
             match worker.read_notes(files).and_then(|()| worker.read_titles(files)) {
                 Ok(found) => {
                     all_read = true;

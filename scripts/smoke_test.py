@@ -16,20 +16,35 @@ from pathlib import Path
 import psutil
 from PIL import ImageGrab
 
+# The notes can be in Turkish, which the console of a Windows computer may not be able to show.
+sys.stdout.reconfigure(encoding="utf-8")
+
 user32 = ctypes.windll.user32
 user32.FindWindowW.restype = ctypes.c_void_p
 user32.GetForegroundWindow.restype = ctypes.c_void_p
 user32.IsWindowVisible.argtypes = [ctypes.c_void_p]
 
-CTRL, SHIFT, ESCAPE, SPACE, MINUS, N, P, ENTER = 0x11, 0x10, 0x1B, 0x20, 0xBD, 0x4E, 0x50, 0x0D
+CTRL, SHIFT, ESCAPE, SPACE, MINUS, M, N, P, ENTER = (
+    0x11, 0x10, 0x1B, 0x20, 0xBD, 0x4D, 0x4E, 0x50, 0x0D
+)
 ZERO = 0x30
 READ_PAGES = "SELECT count(*) FROM links WHERE title LIKE '%Tulip%'"
+MODELS = Path(os.environ["LOCALAPPDATA"], "com.projectthread.desktop")
+RECORDINGS = Path(__file__).parent.parent / "src-tauri" / "voice"
 DATABASE = Path(os.environ["APPDATA"], "com.projectthread.desktop", "project-thread.sqlite")
 
 
 def press(*keys):
     for key in keys:
         user32.keybd_event(key, 0, 0, 0)
+    for key in reversed(keys):
+        user32.keybd_event(key, 0, 2, 0)
+
+
+def hold(seconds, *keys):
+    for key in keys:
+        user32.keybd_event(key, 0, 0, 0)
+    time.sleep(seconds)
     for key in reversed(keys):
         user32.keybd_event(key, 0, 2, 0)
 
@@ -325,12 +340,97 @@ def pin_and_transparency():
         behind.kill()
 
 
+def start(executable, recording=None):
+    """Starts the app, with a recording to hear in place of the microphone."""
+    environment = dict(os.environ)
+    if recording:
+        environment["PROJECT_THREAD_MICROPHONE"] = str(RECORDINGS / recording)
+    app = subprocess.Popen([executable], env=environment)
+    wait("start to page in front", in_front)
+    time.sleep(1)
+    return app
+
+
+def stop(app):
+    app.kill()
+    app.wait()
+    time.sleep(2)
+
+
+def voice(executable):
+    """Talks to the app in English and Turkish. The computer that tests this has no microphone."""
+    app = start(executable, "tomorrow-en.wav")
+    before = memory(app, "before talking")
+    count = number("SELECT count(*) FROM reminders")
+    press(CTRL, M)
+    time.sleep(1)
+    screenshot("offer to download speech to text")
+    press(CTRL, M)
+    time.sleep(3)
+    screenshot("downloading speech to text")
+    wait("speech model fetched", lambda: any(MODELS.glob("nemotron*/encoder.onnx.data")), seconds=600)
+    time.sleep(1)
+    screenshot("speech to text is ready")
+
+    # The recording takes 4 seconds, and goes on with silence.
+    clock = time.perf_counter()
+    hold(5, CTRL, M)
+    screenshot("after talking")
+    said = "Remind me tomorrow at eleven to call the dentist"
+    wait("English speech written down", lambda: notes()[-1].rstrip(".") == said, seconds=30)
+    print(f"from the first press to the whole note: {time.perf_counter() - clock:.1f} s", flush=True)
+    wait("spoken reminder set", lambda: number("SELECT count(*) FROM reminders") == count + 1)
+    time.sleep(1)
+    screenshot("a note by voice")
+    during = memory(app, "after talking, with the speech model")
+
+    # The model is in memory now, so words come while someone is still talking.
+    press(CTRL, N)
+    time.sleep(0.3)
+    written = len(notes())
+    press(CTRL, M)
+    wait("first words after opening the microphone", lambda: len(notes()) > written)
+    if len(notes()[-1]) >= len(said):
+        sys.exit("FAILED: the words only came at the end")
+    screenshot("while talking")
+    # The page goes away in the middle of the sentence, and what was said until then is kept.
+    press(ESCAPE)
+    wait("Esc hides the page while talking", lambda: not visible())
+    time.sleep(3)
+    kept = notes()[-1]
+    print("kept after Esc:", kept, flush=True)
+    if not said.startswith(kept.rstrip(".")):
+        sys.exit(f"FAILED: unexpected words {kept!r}")
+    time.sleep(125)
+    after = memory(app, "two minutes after talking")
+    if during - before < 300 or after - before > (during - before) / 2:
+        sys.exit("FAILED: the speech model did not leave memory")
+    stop(app)
+
+    app = start(executable, "monday-tr.wav")
+    count = number("SELECT count(*) FROM reminders")
+    hold(5, CTRL, M)
+    said = "Her pazartesi dokuz buçukta hatırlat"
+    wait("Turkish speech written down", lambda: notes()[-1].rstrip(".") == said, seconds=30)
+    wait("spoken Turkish reminder set", lambda: number("SELECT count(*) FROM reminders") == count + 1)
+    stop(app)
+
+    app = start(executable)
+    press(CTRL, M)
+    time.sleep(2)
+    screenshot("without a microphone")
+    write("still typing")
+    wait("typing works without a microphone", lambda: notes()[-1] == "still typing")
+    stop(app)
+
+
 def memory(app, when):
     parent = psutil.Process(app.pid)
     used = sum(
         process.memory_info().private for process in [parent, *parent.children(recursive=True)]
     )
     print(f"private memory {when}: {used / 2**20:.0f} MB", flush=True)
+    return used / 2**20
 
 
 def screenshot(name):
@@ -437,11 +537,11 @@ def main():
     app = subprocess.Popen([executable])
     wait("full start while pinned and see-through", in_front)
     pin_and_transparency()
-    app.kill()
-    app.wait()
+    stop(app)
+    voice(executable)
 
     # The model must not slow down opening the app, so compare starts with and without it.
-    model = next(Path(os.environ["LOCALAPPDATA"], "com.projectthread.desktop").glob("embedding*"))
+    model = next(MODELS.glob("embedding*"))
     aside = model.with_name("aside")
     for _ in range(3):
         for with_model in (True, False):

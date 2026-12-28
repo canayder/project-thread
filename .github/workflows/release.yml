@@ -70,6 +70,14 @@ jobs:
           $env:ORT_DYLIB_PATH = "$PWD/src-tauri/windows/onnxruntime.dll"
           cargo test --manifest-path src-tauri/Cargo.toml --lib -- --ignored --nocapture sample_notes alike about_it
 
+      - name: Test speech to text with the speech model
+        if: github.event.action != 'closed'
+        shell: pwsh
+        run: |
+          $env:PROJECT_THREAD_SPEECH = (Get-Item "$env:LOCALAPPDATA/com.projectthread.desktop/nemotron*").FullName
+          $env:ORT_DYLIB_PATH = "$PWD/src-tauri/windows/onnxruntime.dll"
+          cargo test --manifest-path src-tauri/Cargo.toml --lib -- --ignored --nocapture writes_down
+
       - name: Install over the released version
         if: github.event.action != 'closed'
         shell: pwsh

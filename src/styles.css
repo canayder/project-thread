@@ -71,7 +71,8 @@ textarea {
 .all,
 .clear,
 .pin,
-.new {
+.new,
+.talk {
   float: right;
   width: 44px;
   height: 36px;
@@ -79,14 +80,20 @@ textarea {
   opacity: 0;
 }
 
-.page:hover :is(.close, .all, .clear, .pin, .new),
+.page:hover :is(.close, .all, .clear, .pin, .new, .talk),
 .clear[aria-pressed="true"],
-.pin[aria-pressed="true"] {
+.pin[aria-pressed="true"],
+.talk[aria-pressed="true"] {
   opacity: 1;
 }
 
-:is(.close, .all, .clear, .pin, .new):hover {
+:is(.close, .all, .clear, .pin, .new, .talk):hover {
   background: var(--hover);
+}
+
+/* Red, like every light that says a microphone is on. */
+.talk[aria-pressed="true"] {
+  color: var(--error);
 }
 
 .clear {
