@@ -16,6 +16,7 @@ type Setup = {
   cards?: Card[];
   titles?: Record<string, string>;
   empty?: CanvasData["empty"];
+  reminders?: { id: number; text: string }[];
   start?: { note?: number | null; pinned?: boolean; transparency?: number };
 };
 
@@ -47,20 +48,45 @@ export const NOTES: Required<Pick<Setup, "cards" | "titles">> = {
 };
 
 /** Stands in for the Rust side. It keeps notes and places, and does no grouping of its own. */
-function pretend({ cards = [], titles = {}, empty = [], start = {} }: Setup) {
+function pretend({ cards = [], titles = {}, empty = [], reminders = [], start = {} }: Setup) {
   const app = { cards, titles, empty, calls: [] as Call[], drawn: [] as string[], failing: null };
   window.app = app;
   let next = Math.max(0, ...cards.map((card) => card.id)) + 1;
   const canvas = () => structuredClone({ cards: app.cards, titles: app.titles, empty: app.empty });
+  const read = (card?: Card) => (card ? { id: card.id, content: card.text } : null);
+  let deleted: Card | undefined;
   const answers: Record<string, (details: any) => unknown> = {
     page_ready: () => ({ note: null, pinned: false, taken: null, transparency: 0, ...start }),
-    save_note: ({ id }) => id ?? next++,
-    read_note: ({ id }) => {
-      const card = app.cards.find((other) => other.id === id);
-      return card ? { id, content: card.text } : null;
+    save_note: ({ id, content }) => {
+      const note = app.cards.find((other) => other.id === id);
+      if (note) note.text = content;
+      else if (content.trim()) {
+        app.cards.push({ id: next, text: content, group: null, x: 0, y: 1840 + 184 * next });
+        return next++;
+      }
+      return id;
     },
-    matching_notes: () => [],
-    reminders_of: () => [],
+    read_note: ({ id }) => read(app.cards.find((card) => card.id === id)),
+    older_note: ({ id }) => read(app.cards.findLast((card) => id === null || card.id < id)),
+    newer_note: ({ id }) => read(app.cards.find((card) => card.id > id)),
+    delete_note: ({ id }) => {
+      deleted = app.cards.find((card) => card.id === id);
+      app.cards = app.cards.filter((card) => card !== deleted);
+    },
+    restore_note: () => {
+      app.cards.push(deleted!);
+      return read(deleted);
+    },
+    // Every other note with the last word of the page.
+    matching_notes: ({ text, exclude }) => {
+      const word = text.trim().split(/\s+/).pop();
+      const found = app.cards.filter((card) => card.id !== exclude && word && card.text.includes(word));
+      return found.slice(0, 3).map(read);
+    },
+    reminders_of: () => structuredClone(reminders),
+    cancel_reminder: ({ id }) => {
+      reminders = reminders.filter((reminder) => reminder.id !== id);
+    },
     canvas,
     move_notes: ({ ids, target, x, y }) => {
       const group =

@@ -1185,4 +1185,104 @@ mod tests {
         arrange(&notes, &[], true);
         println!("one new note by meaning: {:?}", start.elapsed());
     }
+
+    /// Sample notes in English and Turkish as (subject, note). A subject of "-" has just the one.
+    fn samples() -> Vec<(&'static str, &'static str)> {
+        let lines = include_str!("../meaning/samples.txt").lines();
+        lines.map(|line| line.split_once('|').expect("subject|note")).collect()
+    }
+
+    fn read_samples(model: &mut meaning::Model) -> Vec<Item> {
+        let mut notes = items(&samples().iter().map(|(_, note)| *note).collect::<Vec<_>>());
+        for note in &mut notes {
+            note.meaning = Some(model.meaning(&note.content).unwrap());
+        }
+        notes
+    }
+
+    /// How many pairs of notes are rightly together, wrongly together and wrongly apart.
+    fn compare_pairs(notes: &[Item]) -> (f32, f32, f32) {
+        let subject = |note: &Item| samples()[note.id as usize - 1].0;
+        let (mut right, mut wrong, mut missed) = (0.0, 0.0, 0.0);
+        for (index, a) in notes.iter().enumerate() {
+            for b in &notes[..index] {
+                let same = subject(a) == subject(b) && subject(a) != "-";
+                let group = a.place.unwrap().group;
+                match (same, group.is_some() && group == b.place.unwrap().group) {
+                    (true, true) => right += 1.0,
+                    (false, true) => wrong += 1.0,
+                    (true, false) => missed += 1.0,
+                    _ => {}
+                }
+            }
+        }
+        (right, wrong, missed)
+    }
+
+    /// The numbers below are a little under what this version reaches, so that a change that makes
+    /// grouping worse is noticed.
+    #[test]
+    #[ignore = "needs the model"]
+    fn sample_notes_are_grouped_by_subject() {
+        let mut notes = read_samples(&mut meaning::tests::model());
+        let mut seed = 5u64;
+        let (mut total, runs) = (0.0, 12);
+        for run in 0..runs {
+            // Written in another order every time, and up to four between two arrangements.
+            for last in (1..notes.len()).rev() {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                notes.swap(last, (seed >> 33) as usize % (last + 1));
+            }
+            let (right, wrong, missed) = compare_pairs(&arrive(&notes, 1 + run % 4));
+            let score = 2.0 * right / (2.0 * right + wrong + missed);
+            println!("{right} right, {wrong} wrong, {missed} missed: {score:.2}");
+            assert!(score > 0.72);
+            total += score;
+        }
+        println!("average {:.2}", total / runs as f32);
+        assert!(total / runs as f32 > 0.8);
+    }
+
+    #[test]
+    #[ignore = "needs the model"]
+    fn titles_take_the_sample_notes_about_them() {
+        let mut model = meaning::tests::model();
+        let notes = read_samples(&mut model);
+        let titles = [
+            ("garden", ["Garden", "Bahçe"]),
+            ("lisbon", ["Lisbon trip", "Lizbon"]),
+            ("baking", ["Baking", "Recipes"]),
+            ("guitar", ["Guitar", "Müzik"]),
+            ("space", ["Space", "Uzay"]),
+            ("health", ["Health", "Sağlık"]),
+            ("money", ["Bills", "Faturalar"]),
+            ("film", ["Films to watch", "Filmler"]),
+            ("-", ["Football", "Ideas"]),
+            ("-", ["Japonca", "Önemli"]),
+        ];
+        let (mut right, mut wrong, mut all) = (0, 0, 0);
+        for (subject, title) in titles.iter().flat_map(|(subject, two)| two.map(|title| (subject, title))) {
+            let named = Named { meaning: Some(model.meaning_of_title(title).unwrap()), ..named(9, title, &[]) };
+            // Only the title decides here, without what the group learns from its notes.
+            let title_only = Title::new(&named);
+            let taken: Vec<_> = notes
+                .iter()
+                .zip(samples())
+                .filter(|(note, _)| {
+                    let words: Vec<String> = lowercase_words(&note.content).collect();
+                    let nothing = Words::new();
+                    let about = About { words: &nothing, meaning: note.meaning.as_deref(), turkish: false };
+                    title_only.as_ref().is_some_and(|title| title.fits(about, &words).is_some())
+                })
+                .map(|(_, sample)| sample)
+                .collect();
+            let fitting = taken.iter().filter(|(about, _)| about == subject && *subject != "-").count();
+            println!("{title}: {fitting} right, wrong: {:?}", taken.iter().filter(|(about, _)| about != subject || *subject == "-").collect::<Vec<_>>());
+            right += fitting;
+            wrong += taken.len() - fitting;
+            all += samples().iter().filter(|(about, _)| about == subject && *subject != "-").count();
+        }
+        println!("{right} of {all} right, {wrong} wrong");
+        assert!(right * 10 > all * 5 && wrong * 10 < right);
+    }
 }

@@ -37,11 +37,7 @@ jobs:
       - name: Get the files that run the language model
         run: python scripts/get_onnxruntime.py
 
-      - name: Test native note storage
-        run: cargo test --manifest-path src-tauri/Cargo.toml
-
       - name: Set release version
-        if: github.event.action == 'closed' && github.event.pull_request.merged == true
         shell: pwsh
         run: |
           $config = Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json
@@ -53,6 +49,9 @@ jobs:
             [System.Text.UTF8Encoding]::new($false)
           )
 
+      - name: Test native note storage
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
       - name: Build Windows installers
         run: npm run tauri build
 
@@ -61,6 +60,26 @@ jobs:
         run: |
           pip install pillow psutil
           python scripts/smoke_test.py src-tauri/target/release/project-thread.exe screenshots
+
+      - name: Test grouping with the language model
+        if: github.event.action != 'closed'
+        shell: pwsh
+        run: |
+          # The app fetched the model while it was tried.
+          $env:PROJECT_THREAD_MODEL = (Get-Item "$env:LOCALAPPDATA/com.projectthread.desktop/embedding*").FullName
+          $env:ORT_DYLIB_PATH = "$PWD/src-tauri/windows/onnxruntime.dll"
+          cargo test --manifest-path src-tauri/Cargo.toml --lib -- --ignored --nocapture sample_notes alike about_it
+
+      - name: Install over the released version
+        if: github.event.action != 'closed'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download --pattern "*setup.exe" --dir released
+          $new = (Get-Item src-tauri/target/release/bundle/nsis/*setup.exe).FullName
+          $released = (Get-Item released/*setup.exe).FullName
+          python scripts/upgrade_test.py $new screenshots $released
 
       - name: Keep the screenshots
         if: always() && github.event.action != 'closed'

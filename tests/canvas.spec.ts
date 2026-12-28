@@ -147,6 +147,25 @@ test.describe("moving notes", () => {
     expect(await app.calls("move_notes")).toMatchObject([{ ids: [4] }, { ids: [2] }]);
   });
 
+  test("notes moved together can be moved one by one afterwards", async ({ app, page }) => {
+    await app.openCanvas();
+    await page.keyboard.down("Control");
+    for (const id of [1, 4]) await app.click(await app.card(id));
+    await page.keyboard.up("Control");
+    await app.drag(await app.card(1), await app.at(BLANK));
+    await page.keyboard.press("0");
+    await app.settle();
+    await app.drag(await app.card(4), await app.card(2));
+    expect(await app.calls("move_notes")).toMatchObject([{ ids: [1, 4] }, { ids: [4] }]);
+  });
+
+  test("a note dropped just outside its group leaves it", async ({ app }) => {
+    await app.openCanvas();
+    // Still over the spot that the note itself came from.
+    await app.drag(await app.card(5), await app.at({ x: 1440, y: 0 }));
+    expect(await app.calls("move_notes")).toMatchObject([{ ids: [5], target: "new" }]);
+  });
+
   test("Esc cancels a drag, then the selection, then leaves", async ({ app, page }) => {
     await app.openCanvas();
     await page.keyboard.down("Control");

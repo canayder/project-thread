@@ -318,7 +318,7 @@ fn for_each_field<'a>(mut data: &'a [u8], mut each: impl FnMut(u64, Value<'a>) -
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     /// The real model, for the tests that need it. Point PROJECT_THREAD_MODEL at its folder and
