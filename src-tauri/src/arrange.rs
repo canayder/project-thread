@@ -34,6 +34,8 @@ const BY_MEANING: Limits =
 const NEIGHBOURS: usize = 24;
 /// How well an everyday word must fit a group to be its title.
 const LABEL_FITS: f32 = 0.35;
+/// Groups with more notes than this are not split.
+const LARGE_GROUP: usize = 300;
 /// Fewer notes than this stay loose.
 const SMALLEST_GROUP: usize = 3;
 /// Free cells kept around a new group so it has room to grow.
@@ -67,6 +69,7 @@ struct About<'a> {
     turkish: bool,
 }
 
+#[cfg_attr(test, derive(Clone))]
 pub struct Item {
     pub id: i64,
     pub content: String,
@@ -74,6 +77,10 @@ pub struct Item {
     /// The text changed since the note was placed.
     pub changed: bool,
     pub meaning: Option<Meaning>,
+    /// Someone put the note where it is, so it stays there.
+    pub by_hand: bool,
+    /// Someone named the note's group, so the group stays whole.
+    pub in_named_group: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -329,6 +336,18 @@ fn cluster(loose: &[usize], about: &[About], by_meaning: bool) -> Vec<Vec<usize>
     found
 }
 
+/// Notes in a group that would not be grouped with most of it if they were all new.
+fn strays_in(notes: &[usize], about: &[About]) -> Vec<usize> {
+    // Large groups are settled, and take long to compare.
+    if notes.len() <= SMALLEST_GROUP || notes.len() > LARGE_GROUP {
+        return Vec::new();
+    }
+    // The first cluster is the largest, and the oldest among equals.
+    let clusters = cluster(notes, about, true);
+    let Some(main) = clusters.first() else { return Vec::new() };
+    notes.iter().copied().filter(|note| !main.contains(note)).collect()
+}
+
 /// The topic most like a note, if it is like it enough.
 fn best_topic(topics: &HashMap<i64, Topic>, note: About, enough: f32) -> Option<i64> {
     topics
@@ -447,12 +466,36 @@ fn title(topic: &Topic, members: &[usize], about: &[About], spelling: &[String])
             names.insert(0, label);
         }
     }
+    if names.is_empty() {
+        // Notes that someone put together may share nothing.
+        names.push(words.first().map_or("Notes", |(id, _)| spelling[*id as usize].as_str()));
+    }
     let title = names.join(", ");
     let mut characters = title.chars();
     match characters.next() {
         Some(first) => first.to_uppercase().chain(characters).collect(),
         None => String::new(),
     }
+}
+
+/// Free places near a point for notes that someone moves there, given the notes that stay.
+pub fn places_near(
+    point: (f64, f64),
+    group: Option<i64>,
+    count: usize,
+    staying: &[Place],
+) -> Vec<Place> {
+    let mut grid = Grid::new(staying.len() + count);
+    for place in staying {
+        grid.taken.insert(cell_at(place.x, place.y), place.group);
+    }
+    (0..count)
+        .map(|_| {
+            let cell = grid.beside(cell_at(point.0, point.1), group);
+            grid.taken.insert(cell, group);
+            Place { group, x: f64::from(cell.0) * step().0, y: f64::from(cell.1) * step().1 }
+        })
+        .collect()
 }
 
 /// By meaning, a note whose meaning is not known yet waits among the loose notes.
@@ -480,6 +523,9 @@ pub fn arrange(items: &[Item], by_meaning: bool) -> Arrangement {
     let mut open: Vec<usize> = Vec::new();
     for (note, item) in items.iter().enumerate() {
         match item.place {
+            Some(Place { group, .. }) if item.by_hand => {
+                members.entry(group).or_default().push(note);
+            }
             Some(Place { group: Some(group), .. })
                 if !item.changed || topics[&group].like_others(about[note]) >= limits.unlike =>
             {
@@ -497,19 +543,6 @@ pub fn arrange(items: &[Item], by_meaning: bool) -> Arrangement {
         })
         .collect();
 
-    let mut grid = Grid::new(items.len());
-    let mut cells: HashMap<Option<i64>, Vec<Cell>> = HashMap::new();
-    let settled = members.values().flatten().copied().collect::<HashSet<_>>();
-    for (note, item) in items.iter().enumerate() {
-        if let Some(place) = item.place {
-            if settled.contains(&note) || place.group.is_none() {
-                let cell = cell_at(place.x, place.y);
-                grid.taken.insert(cell, place.group);
-                cells.entry(place.group).or_default().push(cell);
-            }
-        }
-    }
-
     // Existing groups take the notes that fit them.
     let mut joining: Vec<(usize, Option<i64>)> = Vec::new();
     let mut loose: Vec<usize> = Vec::new();
@@ -526,21 +559,22 @@ pub fn arrange(items: &[Item], by_meaning: bool) -> Arrangement {
         }
     }
 
-    // The rest may form new groups among themselves.
+    // The rest may form new groups among themselves, or else join the nearest group.
     let mut next_group = items
         .iter()
         .filter_map(|item| item.place?.group)
         .max()
         .unwrap_or(0);
     let mut new_groups: Vec<(i64, usize)> = Vec::new();
+    let mut grouped: HashSet<usize> = HashSet::new();
     for found in cluster(&loose, &about, by_meaning) {
         next_group += 1;
         let topic = topics.entry(next_group).or_default();
         found.iter().for_each(|note| topic.add(about[*note]));
         new_groups.push((next_group, found.len()));
+        grouped.extend(&found);
         joining.extend(found.into_iter().map(|note| (note, Some(next_group))));
     }
-    let grouped: HashSet<usize> = joining.iter().map(|(note, _)| *note).collect();
     let leftover: Vec<(usize, Option<i64>)> = loose
         .into_iter()
         .filter(|note| !grouped.contains(note))
@@ -552,6 +586,48 @@ pub fn arrange(items: &[Item], by_meaning: bool) -> Arrangement {
         }
         joining.push((note, group));
     }
+
+    // The nearest group may be the only one. Once there are enough notes about something else in a
+    // group, they leave it together.
+    if by_meaning {
+        let mut whole: HashMap<i64, Vec<usize>> = HashMap::new();
+        let mut free: Vec<usize> = Vec::new();
+        let kept = members.iter().flat_map(|(group, notes)| notes.iter().map(|note| (*note, *group)));
+        for (note, group) in kept.chain(joining.iter().copied()) {
+            match group {
+                Some(group) => whole.entry(group).or_default().push(note),
+                None if about[note].meaning.is_some() && !items[note].by_hand => free.push(note),
+                None => {}
+            }
+        }
+        for notes in whole.values_mut() {
+            // Until all of its notes have been read, there is no telling which ones don't fit.
+            let unknown = |note: &usize| about[*note].meaning.is_none();
+            if notes.iter().any(|note| items[*note].in_named_group || unknown(note)) {
+                continue;
+            }
+            notes.sort_unstable();
+            let strays = strays_in(notes, &about);
+            free.extend(strays.into_iter().filter(|note| !items[*note].by_hand));
+        }
+        free.sort_unstable();
+        for found in cluster(&free, &about, true) {
+            next_group += 1;
+            new_groups.push((next_group, found.len()));
+            let found: HashSet<usize> = found.into_iter().collect();
+            members.values_mut().for_each(|notes| notes.retain(|note| !found.contains(note)));
+            joining.retain(|(note, _)| !found.contains(note));
+            joining.extend(found.into_iter().map(|note| (note, Some(next_group))));
+        }
+        // What the groups are about now that notes have left them.
+        topics.clear();
+        let staying = members.iter().flat_map(|(group, notes)| notes.iter().map(|note| (*note, *group)));
+        for (note, group) in staying.chain(joining.iter().copied()) {
+            if let Some(group) = group {
+                topics.entry(group).or_default().add(about[note]);
+            }
+        }
+    }
     // Loose notes that stay loose stay where they are.
     joining.retain(|(note, group)| {
         let stays = group.is_none() && matches!(items[*note].place, Some(Place { group: None, .. }));
@@ -561,14 +637,13 @@ pub fn arrange(items: &[Item], by_meaning: bool) -> Arrangement {
         !stays
     });
 
-    // Loose notes that found a group give up their old cell.
-    for (note, _) in &joining {
-        if let Some(Place { group: None, x, y }) = items[*note].place {
-            let cell = cell_at(x, y);
-            grid.taken.remove(&cell);
-            if let Some(cells) = cells.get_mut(&None) {
-                cells.retain(|other| *other != cell);
-            }
+    let mut grid = Grid::new(items.len());
+    let mut cells: HashMap<Option<i64>, Vec<Cell>> = HashMap::new();
+    for (group, notes) in &members {
+        for place in notes.iter().filter_map(|note| items[*note].place) {
+            let cell = cell_at(place.x, place.y);
+            grid.taken.insert(cell, *group);
+            cells.entry(*group).or_default().push(cell);
         }
     }
 
@@ -658,6 +733,8 @@ mod tests {
                 place: None,
                 changed: false,
                 meaning: None,
+                by_hand: false,
+                in_named_group: false,
             })
             .collect()
     }
@@ -709,6 +786,8 @@ mod tests {
             place: None,
             changed: false,
             meaning: None,
+            by_hand: false,
+            in_named_group: false,
         });
         let arrangement = arrange(&notes, false);
         assert_eq!(arrangement.placed.len(), 1);
@@ -730,6 +809,8 @@ mod tests {
             place: None,
             changed: false,
             meaning: None,
+            by_hand: false,
+            in_named_group: false,
         });
         let arrangement = arrange(&notes, false);
         apply(&mut notes, &arrangement);
@@ -747,6 +828,72 @@ mod tests {
         let arrangement = arrange(&notes, false);
         assert_eq!(arrangement.placed.len(), 1);
         assert_eq!(arrangement.placed[0].1.group, group(&notes, 4));
+    }
+
+    /// Notes that each point along the numbers they are about.
+    fn about(subjects: &[&[usize]]) -> Vec<Item> {
+        let mut notes = items(&vec!["note"; subjects.len()]);
+        for (note, subjects) in notes.iter_mut().zip(subjects) {
+            let mut numbers = vec![0.0; meaning::SIZE];
+            subjects.iter().for_each(|subject| numbers[*subject] = 1.0);
+            note.meaning = Some(meaning::unit(numbers));
+        }
+        notes
+    }
+
+    /// Arranges notes while they are written, so many at a time.
+    fn arrive(notes: &[Item], at_a_time: usize) -> Vec<Item> {
+        let mut written = Vec::new();
+        for some in notes.chunks(at_a_time) {
+            written.extend_from_slice(some);
+            let arrangement = arrange(&written, true);
+            apply(&mut written, &arrangement);
+        }
+        written
+    }
+
+    /// Three notes on one subject, then three on another that are a little like the first ones.
+    fn mixed() -> Vec<Item> {
+        about(&[&[0, 9], &[0, 9], &[0, 9], &[1, 2, 3, 9], &[1, 2, 3, 9], &[1, 2, 3, 9], &[1, 2, 3]])
+    }
+
+    #[test]
+    fn a_second_subject_leaves_a_group_once_it_has_enough_notes() {
+        // Someone may write several notes before the canvas is arranged again.
+        for at_a_time in 1..=7 {
+            let notes = arrive(&mixed(), at_a_time);
+            let groups: Vec<_> = (0..7).map(|index| group(&notes, index)).collect();
+            assert_ne!(groups[0], groups[3], "{at_a_time} at a time");
+            assert_eq!(groups[..3], [groups[0]; 3], "{at_a_time} at a time");
+            assert_eq!(groups[3..], [groups[3]; 4], "{at_a_time} at a time");
+        }
+    }
+
+    #[test]
+    fn what_someone_did_by_hand_stays() {
+        let together = Place { group: Some(1), x: 0.0, y: 0.0 };
+        let mut notes = mixed();
+        for (index, note) in notes.iter_mut().enumerate() {
+            note.place = Some(Place { x: index as f64 * step().0, ..together });
+        }
+        notes[3].by_hand = true;
+        notes[6].place = None;
+        notes[6].by_hand = false;
+        let arrangement = arrange(&notes, true);
+        assert!(arrangement.placed.iter().all(|(id, _)| *id != 4));
+        notes.iter_mut().for_each(|note| note.in_named_group = note.place.is_some());
+        assert!(arrange(&notes, true).placed.iter().all(|(id, _)| *id == 7));
+    }
+
+    #[test]
+    fn moved_notes_land_beside_each_other() {
+        let staying = [Place { group: Some(1), x: 0.0, y: 0.0 }];
+        let joined = places_near((0.0, 0.0), Some(1), 2, &staying);
+        assert!(joined.iter().all(|place| place.x.hypot(place.y) < 400.0 && *place != staying[0]));
+        assert_ne!(joined[0], joined[1]);
+        // A new group doesn't touch the others.
+        let apart = places_near((step().0, 0.0), Some(2), 1, &staying);
+        assert!(apart[0].x.abs() > step().0 || apart[0].y.abs() > step().1);
     }
 
     #[test]
@@ -798,7 +945,7 @@ mod tests {
         apply(&mut notes, &arrangement);
         let loose = notes.iter().filter(|item| item.place.unwrap().group.is_none()).count();
         println!("{loose} loose");
-        notes.push(Item { id: 0, content: contents[0].clone(), place: None, changed: false, meaning: None });
+        notes.extend(items(&[&contents[0]]));
         let start = std::time::Instant::now();
         arrange(&notes, false);
         println!("one new note: {:?}", start.elapsed());

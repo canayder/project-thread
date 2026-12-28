@@ -6,3 +6,5 @@ src-tauri/gen
 *.sqlite-shm
 *.sqlite-wal
 src-tauri/windows/
+test-results
+playwright-report

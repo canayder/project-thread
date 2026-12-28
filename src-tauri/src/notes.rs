@@ -1,9 +1,9 @@
-use crate::arrange::{Arrangement, Item, Place};
+use crate::arrange::{self, Arrangement, Item, Place};
 use crate::meaning::{self, Meaning};
 use crate::links::{self, Outcome, Page, Pages};
 use crate::{model_files, phrases};
 use rusqlite::{params, Connection, OptionalExtension, Row};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
 const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
@@ -153,6 +153,18 @@ pub fn initialize(connection: &Connection) -> rusqlite::Result<()> {
                  UNIQUE (note_id, words)
              );
              PRAGMA user_version = 6;
+             COMMIT;",
+        )?;
+    }
+    if version < 7 {
+        connection.execute_batch(
+            "BEGIN;
+             -- What someone placed or named is left as it is.
+             ALTER TABLE places ADD COLUMN by_hand INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE groups ADD COLUMN by_hand INTEGER NOT NULL DEFAULT 0;
+             -- Groups could not split before, so all of them are looked at once more.
+             UPDATE places SET seen_at = '';
+             PRAGMA user_version = 7;
              COMMIT;",
         )?;
     }
@@ -476,6 +488,16 @@ pub fn by_meaning(connection: &Connection) -> rusqlite::Result<bool> {
     Ok(setting(connection, "grouped_by")?.as_deref() == Some(model_files::VERSION))
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum Reason {
+    /// Notes may have changed since the last time.
+    Changes,
+    /// Someone moved notes or renamed a group, so titles may be out of date.
+    ByHand,
+    /// All notes get new places by meaning, except where someone chose the place.
+    Afresh,
+}
+
 pub struct ToArrange {
     pub items: Vec<Item>,
     pub by_meaning: bool,
@@ -484,8 +506,11 @@ pub struct ToArrange {
 }
 
 /// Every note with its place, for arranging, or None when nothing changed since the last time.
-/// With `afresh`, all notes are given new places by meaning.
-pub fn to_arrange(connection: &Connection, afresh: bool) -> rusqlite::Result<Option<ToArrange>> {
+pub fn to_arrange(
+    connection: &Connection,
+    reason: Reason,
+) -> rusqlite::Result<Option<ToArrange>> {
+    let afresh = reason == Reason::Afresh;
     let by_meaning = afresh || by_meaning(connection)?;
     // By meaning, a note that has a place waits until its new meaning is known.
     let waiting: bool = connection.query_row(
@@ -499,7 +524,7 @@ pub fn to_arrange(connection: &Connection, afresh: bool) -> rusqlite::Result<Opt
         [by_meaning],
         |row| row.get(0),
     )?;
-    if !waiting && !afresh {
+    if !waiting && reason == Reason::Changes {
         return Ok(None);
     }
     let pages = pages(connection)?;
@@ -507,10 +532,12 @@ pub fn to_arrange(connection: &Connection, afresh: bool) -> rusqlite::Result<Opt
     let items = connection
         .prepare(
             "SELECT n.id, n.content, n.modified_at, p.seen_at, p.group_id, p.x, p.y,
-                 m.seen_at IS n.modified_at, CASE WHEN ?1 THEN m.meaning END
+                 m.seen_at IS n.modified_at, CASE WHEN ?1 THEN m.meaning END,
+                 ifnull(p.by_hand, 0), ifnull(g.by_hand, 0)
              FROM notes n
              LEFT JOIN places p ON p.note_id = n.id
              LEFT JOIN meanings m ON m.note_id = n.id
+             LEFT JOIN groups g ON g.id = p.group_id
              WHERE n.deleted_at IS NULL ORDER BY n.id",
         )?
         .query_map([by_meaning], |row| {
@@ -519,8 +546,9 @@ pub fn to_arrange(connection: &Connection, afresh: bool) -> rusqlite::Result<Opt
             let seen_at: Option<String> = row.get(3)?;
             let known = !by_meaning || row.get(7)?;
             let changed = known && seen_at.as_ref().is_some_and(|seen_at| *seen_at != modified_at);
+            let (by_hand, in_named_group) = (row.get(9)?, row.get(10)?);
             let place = match seen_at {
-                Some(_) if !afresh => Some(Place {
+                Some(_) if !afresh || by_hand || in_named_group => Some(Place {
                     group: row.get(4)?,
                     x: row.get(5)?,
                     y: row.get(6)?,
@@ -532,7 +560,7 @@ pub fn to_arrange(connection: &Connection, afresh: bool) -> rusqlite::Result<Opt
             }
             let meaning = row.get_ref(8)?.as_blob_or_null()?.map(meaning::from_bytes);
             let content = about(&row.get::<_, String>(1)?, &pages);
-            Ok(Item { id, content, place, changed, meaning })
+            Ok(Item { id, content, place, changed, meaning, by_hand, in_named_group })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(Some(ToArrange { items, by_meaning, seen }))
@@ -558,8 +586,16 @@ pub fn save_arrangement(
         for (id, modified_at) in &arranged.seen {
             mark.execute(params![id, modified_at])?;
         }
-        change.execute("DELETE FROM groups", [])?;
-        let mut group = change.prepare("INSERT INTO groups (id, title) VALUES (?1, ?2)")?;
+        // A name someone typed is kept for as long as the group has notes, or deleted ones that can
+        // still come back.
+        change.execute(
+            "DELETE FROM groups WHERE NOT by_hand OR id NOT IN
+                 (SELECT group_id FROM places WHERE group_id IS NOT NULL)",
+            [],
+        )?;
+        let mut group = change.prepare(
+            "INSERT INTO groups (id, title) VALUES (?1, ?2) ON CONFLICT (id) DO NOTHING",
+        )?;
         for (id, title) in &arrangement.titles {
             group.execute(params![id, title])?;
         }
@@ -568,6 +604,61 @@ pub fn save_arrangement(
         }
     }
     change.commit()
+}
+
+/// Where someone drops notes on the canvas.
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Target {
+    New,
+    Loose,
+    Group(i64),
+}
+
+/// Puts notes where someone dropped them, near a point on the canvas.
+pub fn move_notes(
+    connection: &Connection,
+    notes: &[i64],
+    target: Target,
+    point: (f64, f64),
+) -> rusqlite::Result<()> {
+    let change = connection.unchecked_transaction()?;
+    let group = match target {
+        Target::Loose => None,
+        Target::Group(group) => Some(group),
+        Target::New => Some(change.query_row(
+            "SELECT 1 + max(ifnull((SELECT max(id) FROM groups), 0),
+                 ifnull((SELECT max(group_id) FROM places), 0))",
+            [],
+            |row| row.get(0),
+        )?),
+    };
+    let staying = change
+        .prepare("SELECT note_id, group_id, x, y FROM places")?
+        .query_map([], |row| {
+            Ok((row.get(0)?, Place { group: row.get(1)?, x: row.get(2)?, y: row.get(3)? }))
+        })?
+        .filter(|found| !matches!(found, Ok((note, _)) if notes.contains(note)))
+        .map(|found| found.map(|(_, place)| place))
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let places = arrange::places_near(point, group, notes.len(), &staying);
+    for (note, place) in notes.iter().zip(places) {
+        change.execute(
+            "UPDATE places SET group_id = ?2, x = ?3, y = ?4, by_hand = 1 WHERE note_id = ?1",
+            params![note, place.group, place.x, place.y],
+        )?;
+    }
+    change.commit()
+}
+
+/// Gives a group a name of someone's own. Without one, it is named automatically again.
+pub fn rename_group(connection: &Connection, id: i64, title: &str) -> rusqlite::Result<()> {
+    let title: String = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    connection.execute(
+        "UPDATE groups SET title = ?2, by_hand = ?3 WHERE id = ?1",
+        params![id, title, !title.is_empty()],
+    )?;
+    Ok(())
 }
 
 #[derive(Debug, Serialize)]
@@ -654,8 +745,8 @@ mod tests {
             .collect())
     }
 
-    fn arrange(connection: &Connection, afresh: bool) -> rusqlite::Result<()> {
-        let waiting = to_arrange(connection, afresh)?.expect("something to arrange");
+    fn arrange(connection: &Connection, reason: Reason) -> rusqlite::Result<()> {
+        let waiting = to_arrange(connection, reason)?.expect("something to arrange");
         let arrangement = crate::arrange::arrange(&waiting.items, waiting.by_meaning);
         save_arrangement(connection, &arrangement, &waiting)
     }
@@ -754,8 +845,8 @@ mod tests {
     #[test]
     fn arranging_places_every_note_once() -> TestResult {
         let connection = notebook(&["Garden fence", "Garden plants", "Garden hedge", "Dentist"])?;
-        arrange(&connection, false)?;
-        assert!(to_arrange(&connection, false)?.is_none());
+        arrange(&connection, Reason::Changes)?;
+        assert!(to_arrange(&connection, Reason::Changes)?.is_none());
 
         let before = canvas(&connection)?;
         assert_eq!(before.cards.len(), 4);
@@ -763,7 +854,7 @@ mod tests {
 
         save(&connection, None, "Garden bench")?;
         delete(&connection, 4)?;
-        arrange(&connection, false)?;
+        arrange(&connection, Reason::Changes)?;
         let after = canvas(&connection)?;
         assert_eq!(after.cards.len(), 4);
         for (old, new) in before.cards.iter().zip(&after.cards).take(3) {
@@ -778,25 +869,121 @@ mod tests {
     }
 
     #[test]
+    fn moves_and_names_by_hand_are_kept() -> TestResult {
+        let connection = notebook(&["Garden fence", "Garden plants", "Garden hedge", "Dentist"])?;
+        arrange(&connection, Reason::Changes)?;
+        let group = |id: i64| -> rusqlite::Result<Option<i64>> {
+            connection.query_row("SELECT group_id FROM places WHERE note_id = ?1", [id], |row| row.get(0))
+        };
+        let garden = group(1)?.expect("a group");
+        rename_group(&connection, garden, "  My  garden ")?;
+        move_notes(&connection, &[3, 4], Target::New, (2000.0, 0.0))?;
+        arrange(&connection, Reason::ByHand)?;
+        let own = group(3)?.expect("a new group");
+        assert_ne!(own, garden);
+        assert_eq!(group(4)?, Some(own));
+        let titles = canvas(&connection)?.titles;
+        assert_eq!(titles[&garden], "My garden");
+        assert!(!titles[&own].is_empty());
+
+        // Neither a rewrite nor a whole new arrangement undoes it.
+        save(&connection, Some(3), "Garden plants and fence")?;
+        read_all(&connection)?;
+        arrange(&connection, Reason::Afresh)?;
+        assert_eq!((group(1)?, group(3)?, group(4)?), (Some(garden), Some(own), Some(own)));
+        assert_eq!(canvas(&connection)?.titles[&garden], "My garden");
+
+        move_notes(&connection, &[4], Target::Loose, (0.0, 2000.0))?;
+        rename_group(&connection, garden, "")?;
+        arrange(&connection, Reason::ByHand)?;
+        assert_eq!(group(4)?, None);
+        let title = &canvas(&connection)?.titles[&garden];
+        assert!(!title.is_empty() && title != "My garden");
+        Ok(())
+    }
+
+    #[test]
+    fn upgrading_splits_a_group_that_was_mixed_before() -> TestResult {
+        let connection =
+            notebook(&["Space", "Sun", "Stars", "Saturn", "Test", "Trial", "Try"])?;
+        read_all(&connection)?;
+        // Everything in one group, the way versions before 7 left it.
+        connection.execute_batch(
+            "INSERT INTO places (note_id, group_id, x, y, seen_at)
+             SELECT id, 1, 264 * id, 0, modified_at FROM notes;
+             INSERT INTO groups (id, title) VALUES (1, 'Study');
+             ALTER TABLE places DROP COLUMN by_hand;
+             ALTER TABLE groups DROP COLUMN by_hand;
+             PRAGMA user_version = 6;",
+        )?;
+        set_setting(&connection, "grouped_by", model_files::VERSION)?;
+        initialize(&connection)?;
+        arrange(&connection, Reason::Changes)?;
+        let Canvas { cards, titles } = canvas(&connection)?;
+        let groups: Vec<_> = cards.iter().map(|card| card.group).collect();
+        assert_eq!(groups[..4], [Some(1); 4]);
+        assert!(groups[4].is_some_and(|group| group != 1));
+        assert_eq!(groups[4..], [groups[4]; 3]);
+        assert_eq!(titles.len(), 2);
+        // The notes that stay did not move, and nothing is left to do.
+        assert!(cards[..4].iter().all(|card| (card.x, card.y) == (264.0 * card.id as f64, 0.0)));
+        assert!(to_arrange(&connection, Reason::Changes)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_note_joins_a_named_group_and_leaves_its_name() -> TestResult {
+        let connection = notebook(&["Garden fence", "Garden plants", "Garden hedge"])?;
+        arrange(&connection, Reason::Changes)?;
+        rename_group(&connection, 1, "Outside")?;
+        save(&connection, None, "Garden shed")?;
+        arrange(&connection, Reason::Changes)?;
+        let Canvas { cards, titles } = canvas(&connection)?;
+        assert!(cards.iter().all(|card| card.group == Some(1)));
+        assert_eq!(titles, HashMap::from([(1, "Outside".to_string())]));
+        Ok(())
+    }
+
+    #[test]
+    fn a_name_comes_back_with_a_restored_note() -> TestResult {
+        let connection = notebook(&["Garden fence", "Dentist"])?;
+        arrange(&connection, Reason::Changes)?;
+        move_notes(&connection, &[1], Target::New, (0.0, 0.0))?;
+        arrange(&connection, Reason::ByHand)?;
+        rename_group(&connection, 1, "Outside")?;
+        delete(&connection, 1)?;
+        arrange(&connection, Reason::ByHand)?;
+        restore(&connection, 1)?;
+        arrange(&connection, Reason::ByHand)?;
+        assert_eq!(canvas(&connection)?.titles[&1], "Outside");
+        // Once the note is gone for good, so is the group.
+        delete(&connection, 1)?;
+        purge_deleted(&connection)?;
+        arrange(&connection, Reason::ByHand)?;
+        assert!(canvas(&connection)?.titles.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn groups_by_meaning_once_every_note_has_one() -> TestResult {
         let connection = notebook(&["Ax", "Bee", "Apple", "Ant"])?;
         use_model(&connection)?;
-        arrange(&connection, false)?;
+        arrange(&connection, Reason::Changes)?;
         assert!(canvas(&connection)?.titles.is_empty());
 
         read_all(&connection)?;
-        arrange(&connection, true)?;
+        arrange(&connection, Reason::Afresh)?;
         let groups = |cards: &[Card]| cards.iter().map(|card| card.group).collect::<Vec<_>>();
         let before = canvas(&connection)?;
         assert_eq!(groups(&before.cards), [Some(1), None, Some(1), Some(1)]);
 
         // A new note waits among the loose ones until its meaning is known.
         save(&connection, None, "Arrow")?;
-        arrange(&connection, false)?;
+        arrange(&connection, Reason::Changes)?;
         assert_eq!(canvas(&connection)?.cards[4].group, None);
-        assert!(to_arrange(&connection, false)?.is_none());
+        assert!(to_arrange(&connection, Reason::Changes)?.is_none());
         read_all(&connection)?;
-        arrange(&connection, false)?;
+        arrange(&connection, Reason::Changes)?;
         let after = canvas(&connection)?;
         assert_eq!(after.cards[4].group, Some(1));
         for (old, new) in before.cards.iter().zip(&after.cards) {
@@ -817,7 +1004,7 @@ mod tests {
         let link = "https://a.com/x7";
         let connection =
             notebook(&["Lisbon hotel", "Lisbon flights", "Lisbon tram", link, "Read https://b.com"])?;
-        arrange(&connection, false)?;
+        arrange(&connection, Reason::Changes)?;
         assert_eq!(canvas(&connection)?.cards[3].group, None);
         assert!(!links_to_read(&connection, true)?.contains(&link.to_string()));
         assert_eq!(links_to_read(&connection, false)?.len(), 2);
@@ -826,7 +1013,7 @@ mod tests {
         save_page(&connection, link, &Outcome::Read(page))?;
         save_page(&connection, "https://b.com", &Outcome::Unreachable)?;
         assert!(links_to_read(&connection, false)?.is_empty());
-        arrange(&connection, false)?;
+        arrange(&connection, Reason::Changes)?;
         let after = canvas(&connection)?;
         assert_eq!(after.cards[3].text, "Alfama guide · a.com");
         assert_eq!(after.cards[3].group, after.cards[0].group);
@@ -894,7 +1081,7 @@ mod tests {
         assert_eq!(matching(&connection, "garden plants", Some(&meaning), None, 3)?.len(), 3);
         println!("matching: {:?}", start.elapsed());
         let start = std::time::Instant::now();
-        to_arrange(&connection, true)?;
+        to_arrange(&connection, Reason::Afresh)?;
         println!("reading everything: {:?}", start.elapsed());
         Ok(())
     }
