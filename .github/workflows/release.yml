@@ -8,6 +8,11 @@ on:
 permissions:
   contents: write
 
+# A newer version of a pull request makes the run for the last one pointless.
+concurrency:
+  group: release-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
 jobs:
   windows-release:
     if: github.event.action != 'closed' || github.event.pull_request.merged == true
