@@ -1,0 +1,39 @@
+name: Store screenshots
+
+# Takes the pictures for the Microsoft Store with the package from a run of "Release Windows app".
+on:
+  workflow_dispatch:
+    inputs:
+      run:
+        description: The id of that run
+        required: true
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  screenshots:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Get the app
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download ${{ inputs.run }} --name notecluster-store --dir store
+          Copy-Item store/*.msix app.zip
+          Expand-Archive app.zip app
+
+      - name: Take the pictures
+        run: |
+          pip install pillow psutil
+          python scripts/store_screenshots.py app/notecluster.exe pictures
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: store-pictures
+          path: pictures
