@@ -51,11 +51,16 @@ test.describe("the menu of a note", () => {
     });
   }
 
-  test("does not open on notes too small to tell apart", async ({ app }) => {
-    const tiny = { ...FAR.cards[6], y: 9200 };
-    await app.openCanvas({ ...FAR, cards: [...NOTES.cards, tiny] });
-    await app.rightClick(await app.card(1));
-    await expect(app.menu).toHaveCount(0);
+  test("opens on notes that are too small to drag, and shows which one", async ({ app }) => {
+    const farther = { ...FAR.cards[6], y: 4600 };
+    await app.openCanvas({ ...FAR, cards: [...NOTES.cards, farther] });
+    const before = await app.picture();
+    await app.rightClick(await app.card(5));
+    expect(await app.picture()).not.toBe(before);
+    await app.menu.getByRole("menuitem", { name: "Mark as done" }).click();
+    expect(await app.calls("mark_notes")).toEqual([{ ids: [5], done: true }]);
+    await app.drag(await app.card(5), await app.card(1));
+    expect(await app.calls("move_notes")).toEqual([]);
   });
 
   test("does not open on a title", async ({ app }) => {

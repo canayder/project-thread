@@ -86,8 +86,9 @@ def explain():
     held = [key for key in range(1, 255) if user32.GetAsyncKeyState(key) & 0x8000]
     print("keys held:", held, flush=True)
     connection = sqlite3.connect(DATABASE)
-    for table in ("notes", "links", "reminders"):
+    for table in ("notes", "links", "reminders", "places"):
         print(f"{table}:", connection.execute(f"SELECT * FROM {table}").fetchall(), flush=True)
+    print("groups:", connection.execute("SELECT id, title, x, y FROM groups").fetchall(), flush=True)
     connection.close()
 
 

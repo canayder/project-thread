@@ -195,9 +195,9 @@ export default function Canvas({
     [locate, scene],
   );
 
-  /** The note that a drag or a selecting click at a point in the window is about. */
+  /** The note at a point in the window, however small it is. */
   const cardUnder = (x: number, y: number) => {
-    if (camera.current.scale < MOVABLE || targetAt(x, y).title) return null;
+    if (targetAt(x, y).title) return null;
     const point = locate(x, y);
     return cardAt(scene, point.x, point.y) ?? null;
   };
@@ -471,7 +471,7 @@ export default function Canvas({
       x,
       y,
       dragged: false,
-      card: cardUnder(x, y),
+      card: camera.current.scale < MOVABLE ? null : cardUnder(x, y),
       group: targetAt(x, y).title?.group ?? null,
       from: locate(x, y),
       kept: event.shiftKey ? new Set(selected.current) : null,
