@@ -210,6 +210,145 @@ test.describe("moving notes", () => {
   });
 });
 
+test.describe("moving a group", () => {
+  test("by its title, with all of its notes", async ({ app }) => {
+    await app.openCanvas();
+    const from = await app.title(1);
+    const start = await app.at({ x: 0, y: 0 });
+    const end = await app.at({ x: 528, y: 552 });
+    await app.drag(from, { x: from.x + end.x - start.x, y: from.y + end.y - start.y });
+    const [move, ...more] = await app.calls("move_group");
+    expect(more).toEqual([]);
+    expect(move.id).toBe(1);
+    expect(move.x).toBeCloseTo(528, -1);
+    expect(move.y).toBeCloseTo(552, -1);
+    // It is still the same group with the same name, and no note was moved out of it.
+    expect(await app.calls("move_notes")).toEqual([]);
+    expect(await app.calls("rename_group")).toEqual([]);
+    await expect(app.titleBox).toHaveCount(0);
+    expect(await app.drawn()).toEqual(expect.arrayContaining(["Space", "Tests"]));
+    await expect(app.canvas).toBeVisible();
+  });
+
+  test("it follows the pointer, title included", async ({ app, page }) => {
+    await app.openCanvas();
+    const before = await app.picture();
+    const from = await app.title(1);
+    await app.hold(from, { x: from.x + 60, y: from.y + 90 });
+    await app.settle();
+    expect(await app.picture({ inUse: true })).not.toBe(before);
+    // Everything is still drawn, once.
+    const drawn = await app.drawn();
+    for (const title of ["Space", "Tests", "Loose notes"]) {
+      expect(drawn.filter((text) => text === title)).toHaveLength(1);
+    }
+    await expect(app.canvas).toHaveCSS("cursor", "grabbing");
+    // Back where it came from, it looks as if nothing had happened.
+    await page.mouse.move(from.x, from.y);
+    expect(await app.picture({ inUse: true })).toBe(before);
+    await page.mouse.up();
+  });
+
+  test("from far away, where notes can't be picked up", async ({ app }) => {
+    const far = { id: 7, text: "far", group: null, x: 0, y: 9200 };
+    await app.openCanvas({ ...NOTES, cards: [...NOTES.cards, far] });
+    const from = await app.title(1);
+    await app.drag(from, { x: from.x - 80, y: from.y + 60 });
+    expect(await app.calls("move_group")).toMatchObject([{ id: 1 }]);
+  });
+
+  test("dropped on another group, the two don't merge", async ({ app }) => {
+    await app.openCanvas();
+    await app.drag(await app.title(1), await app.card(5));
+    expect(await app.calls("move_group")).toMatchObject([{ id: 1 }]);
+    expect(await app.calls("move_notes")).toEqual([]);
+  });
+
+  test("the loose notes move together too", async ({ app }) => {
+    await app.openCanvas();
+    const from = await app.title(null);
+    await app.drag(from, { x: from.x + 100, y: from.y });
+    expect(await app.calls("move_group")).toMatchObject([{ id: null }]);
+  });
+
+  test("a group without notes can be moved", async ({ app }) => {
+    const titles = { ...NOTES.titles, 9: "Lisbon trip" };
+    await app.openCanvas({ ...NOTES, titles, empty: [{ id: 9, x: 1056, y: 736 }] });
+    const from = await app.title(9);
+    await app.drag(from, { x: from.x - 60, y: from.y });
+    expect(await app.calls("move_group")).toMatchObject([{ id: 9 }]);
+    expect(await app.drawn()).toEqual(expect.arrayContaining(["Lisbon trip", "Drag notes here"]));
+  });
+
+  test("a click with a shaky hand still renames", async ({ app }) => {
+    await app.openCanvas();
+    const { x, y } = await app.title(1);
+    await app.drag({ x, y }, { x: x + 2, y: y + 2 });
+    await expect(app.titleBox).toBeFocused();
+    expect(await app.calls("move_group")).toEqual([]);
+  });
+
+  test("picked notes elsewhere stay where they are", async ({ app, page }) => {
+    await app.openCanvas();
+    await page.keyboard.down("Control");
+    await app.click(await app.card(4));
+    await page.keyboard.up("Control");
+    const from = await app.title(1);
+    await app.drag(from, { x: from.x, y: from.y + 80 });
+    expect(await app.calls("move_group")).toMatchObject([{ id: 1 }]);
+    expect(await app.calls("move_notes")).toEqual([]);
+  });
+
+  test("Esc puts it back", async ({ app, page }) => {
+    await app.openCanvas();
+    const before = await app.picture();
+    const from = await app.title(1);
+    await app.hold(from, { x: from.x + 60, y: from.y + 90 });
+    await page.keyboard.press("Escape");
+    await page.mouse.up();
+    expect(await app.picture()).toBe(before);
+    await expect(app.canvas).toBeVisible();
+    expect(await app.calls("move_group")).toEqual([]);
+  });
+
+  test("holding it at the edge moves the view along", async ({ app, page }) => {
+    await app.openCanvas();
+    const from = await app.title(2);
+    await app.hold(from, { x: 678, y: from.y });
+    await page.waitForTimeout(400);
+    await page.mouse.up();
+    await app.settle();
+    const [move] = await app.calls("move_group");
+    const right = (await app.at({ x: 0, y: 0 })).x;
+    const step = (await app.at({ x: 264, y: 0 })).x - right;
+    expect(move.x).toBeGreaterThan(((678 - from.x) / step) * 264 + 200);
+  });
+
+  test("notes that arrive meanwhile don't disturb it", async ({ app, page }) => {
+    await app.openCanvas();
+    const from = await app.title(1);
+    await app.hold(from, { x: from.x + 60, y: from.y });
+    await page.evaluate(() => {
+      window.app.cards.push({ id: 8, text: "saturn", group: 1, x: 264, y: 184, done: false });
+      window.app.emit("arranged", null);
+    });
+    await app.settle();
+    const drawn = await app.drawn();
+    expect(drawn.filter((text) => text === "Space")).toHaveLength(1);
+    await page.mouse.up();
+    await app.settle();
+    expect(await app.calls("move_group")).toMatchObject([{ id: 1 }]);
+  });
+
+  test("a failed move puts it back and says so", async ({ app, page }) => {
+    await app.openCanvas();
+    await page.evaluate(() => (window.app.failing = "move_group"));
+    const from = await app.title(1);
+    await app.drag(from, { x: from.x + 60, y: from.y });
+    await expect(page.locator(".error")).toContainText("The disk is full.");
+  });
+});
+
 test("dragging an empty space moves the view and no notes", async ({ app, page }) => {
   await app.openCanvas();
   const from = await app.at(BLANK);

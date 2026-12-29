@@ -57,6 +57,10 @@ Double-click an empty space to start a group with a title of your own. Loose not
 
 Click a title to rename the group, and clear it to have it named automatically again. Drag a note to another group, or to an empty space to start a new one. To move several, `Ctrl`+click them or hold `Shift` and draw a box around them. What you name and place yourself stays that way.
 
+Drag a group by its title to move all of it. It keeps its shape and its notes, and stays where you put it. Dropped on another group, it goes to the nearest free place next to it.
+
+Right-click a note to mark it as done or to delete it. A note that is done is faded and struck through, and stays in its place. It no longer reminds you, unless the reminder repeats. The app asks before it deletes a note this way, because that can't be undone. If you have selected several notes, both work on all of them.
+
 ## Notes by voice
 
 Hold `Ctrl+M` or the microphone button, talk, and let go. After a short press it listens until the next one, or until nobody has said anything for a minute. The words appear where the caret is while you talk. Leaving the page also stops it, and the last words still go to the note they were said for.

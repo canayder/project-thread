@@ -12,8 +12,10 @@ import {
 export { expect };
 
 type Call = { command: string; details: Record<string, unknown> };
+/** Notes are not done unless a test says so. */
+type Note = Omit<Card, "done"> & { done?: boolean };
 type Setup = {
-  cards?: Card[];
+  cards?: Note[];
   titles?: Record<string, string>;
   empty?: CanvasData["empty"];
   reminders?: { id: number; text: string }[];
@@ -53,7 +55,8 @@ export const NOTES: Required<Pick<Setup, "cards" | "titles">> = {
 
 /** Stands in for the Rust side. It keeps notes and places, and does no grouping of its own. */
 function pretend(setup: Setup) {
-  const { cards = [], titles = {}, empty = [], start = {} } = setup;
+  const { titles = {}, empty = [], start = {} } = setup;
+  const cards = (setup.cards ?? []).map((card) => ({ done: false, ...card }));
   let { reminders = [] } = setup;
   const callbacks: ((message: unknown) => void)[] = [];
   const listeners = new Map<number, { event: string; handler: number }>();
@@ -82,7 +85,7 @@ function pretend(setup: Setup) {
       const note = app.cards.find((other) => other.id === id);
       if (note) note.text = content;
       else if (content.trim()) {
-        app.cards.push({ id: next, text: content, group: null, x: 0, y: 1840 + 184 * next });
+        app.cards.push({ id: next, text: content, group: null, x: 0, y: 1840 + 184 * next, done: false });
         return next++;
       }
       return id;
@@ -127,6 +130,22 @@ function pretend(setup: Setup) {
       });
       if (group !== null) app.titles[group] ??= "Made by hand";
       app.empty = app.empty.filter((other) => other.id !== group);
+      return canvas();
+    },
+    move_group: ({ id, x, y }) => {
+      const members = [
+        ...app.cards.filter((card) => card.group === id),
+        ...app.empty.filter((other) => other.id === id),
+      ];
+      members.forEach((member) => Object.assign(member, { x: member.x + x, y: member.y + y }));
+      return canvas();
+    },
+    mark_notes: ({ ids, done }) => {
+      app.cards.filter((card) => ids.includes(card.id)).forEach((card) => (card.done = done));
+      return canvas();
+    },
+    delete_notes: ({ ids }) => {
+      app.cards = app.cards.filter((card) => !ids.includes(card.id));
       return canvas();
     },
     rename_group: ({ id, title }) => {
@@ -188,6 +207,30 @@ export class App {
     await this.page.addInitScript(pretend, setup);
     await this.page.goto("/");
     await expect(this.editor).toBeFocused();
+  }
+
+  get menu() {
+    return this.page.getByRole("menu");
+  }
+
+  get dialog() {
+    return this.page.getByRole("dialog");
+  }
+
+  /** Right-clicks, and chooses from the menu when given something to choose. */
+  async rightClick({ x, y }: Point, choice?: string) {
+    await this.page.mouse.click(x, y, { button: "right" });
+    await this.settle();
+    if (!choice) return;
+    await this.menu.getByRole("menuitem", { name: choice, exact: true }).click();
+    await this.settle();
+  }
+
+  /** Exactly what the canvas shows, with the mouse away from every note unless it is in use. */
+  async picture({ inUse = false } = {}) {
+    if (!inUse) await this.page.mouse.move(5, 515);
+    await this.settle();
+    return this.canvas.evaluate((canvas: HTMLCanvasElement) => canvas.toDataURL());
   }
 
   /** Opens the canvas, which then shows every note. */

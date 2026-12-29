@@ -147,6 +147,28 @@ fn rename_group(id: i64, title: String, state: State<'_, AppState>) -> Result<Ca
     state.notes(notes::canvas)
 }
 
+/// Moves a whole group by a distance, or the loose notes when there is no id.
+#[tauri::command(async)]
+fn move_group(id: Option<i64>, x: f64, y: f64, state: State<'_, AppState>) -> Result<Canvas, String> {
+    state.worker.by_hand(|connection| notes::move_group(connection, id, (x, y)))?;
+    state.notes(notes::canvas)
+}
+
+/// Deletes notes from the canvas, where nothing brings them back.
+#[tauri::command(async)]
+fn delete_notes(ids: Vec<i64>, state: State<'_, AppState>) -> Result<Canvas, String> {
+    state.worker.by_hand(|connection| notes::delete_many(connection, &ids))?;
+    state.notes(notes::canvas)
+}
+
+#[tauri::command(async)]
+fn mark_notes(ids: Vec<i64>, done: bool, state: State<'_, AppState>) -> Result<Canvas, String> {
+    state.notes(|connection| notes::mark(connection, &ids, done))?;
+    // A note that is done has fewer reminders.
+    let _ = state.reminders.send(());
+    state.notes(notes::canvas)
+}
+
 /// Starts a group that has a title and no notes yet.
 #[tauri::command(async)]
 fn add_group(title: String, x: f64, y: f64, state: State<'_, AppState>) -> Result<Canvas, String> {
@@ -486,6 +508,9 @@ pub fn run() {
             matching_notes,
             canvas,
             move_notes,
+            move_group,
+            delete_notes,
+            mark_notes,
             rename_group,
             add_group,
             set_shortcut,

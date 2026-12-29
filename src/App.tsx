@@ -51,6 +51,8 @@ export default function App() {
   const [canvas, setCanvas] = useState<CanvasData | null>(null);
   const openingCanvas = useRef(false);
   const onCanvas = useRef(false);
+  /** Notes deleted on the canvas. Words that were still on their way must not bring one back. */
+  const gone = useRef(new Set<number>());
   onCanvas.current = canvas !== null;
 
   /** Runs one change at a time, so a page's first save finishes before anything else needs its id. */
@@ -94,6 +96,7 @@ export default function App() {
   /** Writes what someone said where the caret is, or at the end of a page that has been left. */
   const write = useCallback(
     (said: Page, words: string) => {
+      if (said.id !== null && gone.current.has(said.id)) return;
       const { current } = page;
       const here = said === current || (said.id !== null && said.id === current.id);
       const element = editor.current;
@@ -235,6 +238,36 @@ export default function App() {
     (ids: number[], target: Target, x: number, y: number) =>
       change("move_notes", { ids, target, x, y }),
     [change],
+  );
+
+  const moveGroup = useCallback(
+    (id: number | null, x: number, y: number) => change("move_group", { id, x, y }),
+    [change],
+  );
+
+  const markNotes = useCallback(
+    (ids: number[], done: boolean) => void change("mark_notes", { ids, done }),
+    [change],
+  );
+
+  const deleteNotes = useCallback(
+    (ids: number[]) =>
+      void attempt(async () => {
+        const notes = await invoke<CanvasData>("delete_notes", { ids });
+        ids.forEach((id) => gone.current.add(id));
+        const { id } = page.current;
+        flushSync(() => {
+          if (id !== null && ids.includes(id)) {
+            // The page behind the canvas showed one of them.
+            page.current = blankPage();
+            setText("");
+            setReminders([]);
+          }
+          setMatches((shown) => shown.filter((note) => !ids.includes(note.id)));
+          setCanvas((shown) => shown && notes);
+        });
+      }),
+    [attempt],
   );
 
   const renameGroup = useCallback(
@@ -442,7 +475,10 @@ export default function App() {
           current={page.current.id}
           data={canvas}
           onAdd={addGroup}
+          onDelete={deleteNotes}
+          onMark={markNotes}
           onMove={moveNotes}
+          onMoveGroup={moveGroup}
           onOpen={openFromCanvas}
           onRename={renameGroup}
         />

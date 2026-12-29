@@ -1,4 +1,11 @@
-export type Card = { id: number; text: string; group: number | null; x: number; y: number };
+export type Card = {
+  id: number;
+  text: string;
+  group: number | null;
+  x: number;
+  y: number;
+  done: boolean;
+};
 /** `empty` holds the places of groups that have a title and no notes. */
 export type CanvasData = {
   cards: Card[];
@@ -24,6 +31,8 @@ const FULL_TEXT = 0.62;
 
 const FAMILY = '"Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif';
 const PADDING = 16;
+/** How much of a note that is done still shows. */
+const FADED = 0.5;
 const FULL = { font: `15px ${FAMILY}`, line: 21, lines: 6 };
 const LARGE = { font: `600 24px ${FAMILY}`, line: 30, lines: 4 };
 
@@ -201,8 +210,16 @@ export type View = {
 
 export type Box = { left: number; top: number; right: number; bottom: number };
 
-/** Notes being dragged, how far they are from their places, and the group they would join. */
-export type Moving = { ids: Set<number>; x: number; y: number; target: Group | null };
+/** What is being dragged, and how far it is from its place. */
+export type Moving = {
+  ids: Set<number>;
+  x: number;
+  y: number;
+  /** The group that the notes would join. */
+  target: Group | null;
+  /** The group that is being dragged as a whole, in place of notes. */
+  whole: Group | null;
+};
 
 /** Where a group's title was drawn, in window pixels. */
 export type Title = { group: Group; left: number; right: number; y: number };
@@ -210,6 +227,26 @@ export type Title = { group: Group; left: number; right: number; y: number };
 export function draw(
   context: CanvasRenderingContext2D,
   scene: Scene,
+  camera: Camera,
+  view: View,
+): Title[] {
+  const { moving } = view;
+  context.setTransform(view.ratio, 0, 0, view.ratio, 0, 0);
+  context.fillStyle = (view.dark ? DARK : LIGHT).paper;
+  context.fillRect(0, 0, view.width, view.height);
+  if (!moving?.whole) return drawGroups(context, scene.groups, camera, view);
+
+  // The group in hand goes above the others. Moving it is the same as looking from further away.
+  const { id } = moving.whole;
+  const titles = drawGroups(context, scene.groups.filter((group) => group.id !== id), camera, view);
+  const held = scene.groups.filter((group) => group.id === id);
+  const from = { ...camera, x: camera.x - moving.x, y: camera.y - moving.y };
+  return [...titles, ...drawGroups(context, held, from, view)];
+}
+
+function drawGroups(
+  context: CanvasRenderingContext2D,
+  groups: Group[],
   camera: Camera,
   view: View,
 ): Title[] {
@@ -223,13 +260,10 @@ export function draw(
   const inCanvas = () =>
     context.setTransform(ratio * scale, 0, 0, ratio * scale, -left * scale * ratio, -top * scale * ratio);
 
-  context.setTransform(ratio, 0, 0, ratio, 0, 0);
-  context.fillStyle = theme.paper;
-  context.fillRect(0, 0, width, height);
   inCanvas();
 
   const { moving } = view;
-  const near = scene.groups.filter(
+  const near = groups.filter(
     (group) =>
       group.right + GAP > left &&
       group.left - GAP < right &&
@@ -309,23 +343,40 @@ export function draw(
       );
       context.stroke();
     }
-    context.beginPath();
-    for (const card of cards) {
-      const x = card.x - CARD.width / 2;
-      const y = card.y - CARD.height / 2;
-      if (readable) context.roundRect(x, y, CARD.width, CARD.height, 12);
-      else context.rect(x, y, CARD.width, CARD.height);
-    }
     const tinted = !readable && group.id !== null;
     const hue = HUES[(group.id ?? 0) % HUES.length];
-    context.fillStyle = tinted
-      ? view.dark ? `hsl(${hue} 26% 36%)` : `hsl(${hue} 38% 76%)`
-      : theme.card;
-    context.fill();
-    if (readable || group.id === null) {
-      context.strokeStyle = theme.edge;
-      context.lineWidth = 1 / scale;
-      context.stroke();
+    for (const done of [false, true]) {
+      const alike = cards.filter((card) => card.done === done);
+      if (alike.length === 0) continue;
+      context.globalAlpha = done ? FADED : 1;
+      context.beginPath();
+      for (const card of alike) {
+        const x = card.x - CARD.width / 2;
+        const y = card.y - CARD.height / 2;
+        if (readable) context.roundRect(x, y, CARD.width, CARD.height, 12);
+        else context.rect(x, y, CARD.width, CARD.height);
+      }
+      context.fillStyle = tinted
+        ? view.dark ? `hsl(${hue} 26% 36%)` : `hsl(${hue} 38% 76%)`
+        : theme.card;
+      context.fill();
+      if (readable || group.id === null) {
+        context.strokeStyle = theme.edge;
+        context.lineWidth = 1 / scale;
+        context.stroke();
+      }
+      context.globalAlpha = 1;
+      if (done && !readable) {
+        // Too small for text, so one line goes through the whole note.
+        context.beginPath();
+        for (const card of alike) {
+          context.moveTo(card.x - CARD.width * 0.36, card.y);
+          context.lineTo(card.x + CARD.width * 0.36, card.y);
+        }
+        context.strokeStyle = theme.quiet;
+        context.lineWidth = 12;
+        context.stroke();
+      }
     }
   }
 
@@ -349,13 +400,21 @@ export function draw(
       : (card.large ??= wrap(context, card.text.split("\n", 1)[0], LARGE));
     context.font = style.font;
     context.fillStyle = theme.ink;
-    lines.forEach((line, index) =>
-      context.fillText(
-        line,
-        card.x - CARD.width / 2 + PADDING,
-        card.y - CARD.height / 2 + PADDING + style.line * (index + 0.75),
-      ),
-    );
+    if (card.done) context.globalAlpha = FADED;
+    lines.forEach((line, index) => {
+      const x = card.x - CARD.width / 2 + PADDING;
+      const y = card.y - CARD.height / 2 + PADDING + style.line * (index + 0.75);
+      context.fillText(line, x, y);
+      if (!card.done) return;
+      const through = y - style.line * 0.22;
+      context.beginPath();
+      context.moveTo(x, through);
+      context.lineTo(x + context.measureText(line).width, through);
+      context.strokeStyle = theme.ink;
+      context.lineWidth = style.line / 14;
+      context.stroke();
+    });
+    context.globalAlpha = 1;
   };
   for (const cards of seen.values()) cards.forEach(details);
 
@@ -410,12 +469,13 @@ export function draw(
     context.fillText(group.title, x, y);
   }
 
-  if (moving) {
+  if (moving && !moving.whole) {
     // Above everything else, titles included.
     inCanvas();
     context.translate(moving.x, moving.y);
     context.textAlign = "left";
-    for (const card of scene.cards.filter((other) => moving.ids.has(other.id))) {
+    const cards = groups.flatMap((group) => group.cards);
+    for (const card of cards.filter((other) => moving.ids.has(other.id))) {
       context.fillStyle = theme.card;
       context.shadowColor = "rgb(0 0 0 / 0.25)";
       context.shadowBlur = 16 * ratio;

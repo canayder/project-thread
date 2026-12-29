@@ -607,6 +607,30 @@ pub fn places_near(
         .collect()
 }
 
+/// How far a group really moves when someone drags it by a distance. It keeps its shape, and goes to
+/// the nearest place where it doesn't touch anything, given everything else on the canvas.
+pub fn shift(shape: &[(f64, f64)], by: (f64, f64), staying: &[Place]) -> (f64, f64) {
+    let cells: Vec<Cell> = shape.iter().map(|(x, y)| cell_at(*x, *y)).collect();
+    let Some(left) = cells.iter().map(|cell| cell.0).min() else { return (0.0, 0.0) };
+    let top = cells.iter().map(|cell| cell.1).min().unwrap_or(0);
+    let (right, down) = cell_at(by.0, by.1);
+    if (right, down) == (0, 0) {
+        return (0.0, 0.0);
+    }
+    let mut grid = Grid::new(staying.len() + shape.len());
+    for place in staying {
+        // The space around each note is taken as well.
+        let (column, row) = cell_at(place.x, place.y);
+        grid.taken.extend(square(1).map(|(x, y)| ((column + x, row + y), place.group)));
+    }
+    let to = grid.nearest((left + right, top + down), |corner| {
+        cells.iter().all(|cell| {
+            !grid.taken.contains_key(&(corner.0 + cell.0 - left, corner.1 + cell.1 - top))
+        })
+    });
+    (f64::from(to.0 - left) * step().0, f64::from(to.1 - top) * step().1)
+}
+
 /// By meaning, a note whose meaning is not known yet waits among the loose notes.
 pub fn arrange(items: &[Item], named: &[Named], by_meaning: bool) -> Arrangement {
     let limits = if by_meaning { BY_MEANING } else { BY_WORDS };
@@ -919,6 +943,49 @@ mod tests {
         let titles = arrange(&notes, &[], false).titles;
         assert!(titles[&group(&notes, 0).unwrap()].to_lowercase().contains("garden"));
         assert!(titles[&group(&notes, 4).unwrap()].contains("Lisbon"));
+    }
+
+    #[test]
+    fn a_moved_group_keeps_its_shape_and_finds_room() {
+        let shape = [(0.0, 0.0), (264.0, 0.0), (0.0, 184.0)];
+        let alone = |by| shift(&shape, by, &[]);
+        assert_eq!(alone((2640.0, -1840.0)), (2640.0, -1840.0));
+        // Places are on a grid, so a small nudge changes nothing.
+        assert_eq!(alone((2700.0, -1800.0)), (2640.0, -1840.0));
+        assert_eq!(alone((100.0, 80.0)), (0.0, 0.0));
+        assert_eq!(shift(&[], (2640.0, 0.0), &[]), (0.0, 0.0));
+
+        // Dropped on top of another group, it ends up close by, with a free cell between them.
+        let other: Vec<Place> = [(2640.0, 0.0), (2904.0, 0.0), (2640.0, 184.0)]
+            .map(|(x, y)| Place { group: Some(2), x, y })
+            .into();
+        let (x, y) = shift(&shape, (2640.0, 0.0), &other);
+        assert!((x - 2640.0).hypot(y) < 1000.0);
+        for (from_x, from_y) in shape {
+            let (column, row) = cell_at(from_x + x, from_y + y);
+            for place in &other {
+                let cell = cell_at(place.x, place.y);
+                assert!((column - cell.0).abs() > 1 || (row - cell.1).abs() > 1);
+            }
+        }
+    }
+
+    #[test]
+    fn a_moved_group_finds_room_past_a_full_canvas() {
+        let full: Vec<Place> = square(60)
+            .map(|(column, row)| Place {
+                group: None,
+                x: f64::from(column) * step().0,
+                y: f64::from(row) * step().1,
+            })
+            .collect();
+        // Its first note is not its leftmost one.
+        let shape = [(26400.0, 0.0), (26136.0, 184.0)];
+        let (x, y) = shift(&shape, (-26400.0, 0.0), &full);
+        for (from_x, from_y) in shape {
+            let (column, row) = cell_at(from_x + x, from_y + y);
+            assert!(column.abs() > 61 || row.abs() > 61, "{column}, {row}");
+        }
     }
 
     #[test]

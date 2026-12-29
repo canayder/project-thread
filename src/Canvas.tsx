@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent, type PointerEvent } from "react";
+import NoteMenu, { type Asked } from "./NoteMenu";
 import {
   buildScene,
   cardAt,
@@ -27,6 +28,10 @@ type Props = {
   current: number | null;
   onOpen: (id: number) => void;
   onMove: (ids: number[], target: Target, x: number, y: number) => Promise<void>;
+  /** Moves a whole group by a distance, or the loose notes when there is no id. */
+  onMoveGroup: (id: number | null, x: number, y: number) => Promise<void>;
+  onMark: (ids: number[], done: boolean) => void;
+  onDelete: (ids: number[]) => void;
   onRename: (id: number, title: string) => void;
   onAdd: (title: string, x: number, y: number) => void;
 };
@@ -51,6 +56,8 @@ type Press = {
   dragged: boolean;
   /** The note it began on, which a drag moves. */
   card: Card | null;
+  /** The group whose title it began on, which a drag moves as a whole. */
+  group: Group | null;
   /** Where in the canvas it began. */
   from: { x: number; y: number };
   /** With Shift, a drag draws a box around notes, added to these. */
@@ -67,7 +74,17 @@ const EDGE = 36;
 
 const still = () => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
-export default function Canvas({ data, current, onAdd, onMove, onOpen, onRename }: Props) {
+export default function Canvas({
+  data,
+  current,
+  onAdd,
+  onDelete,
+  onMark,
+  onMove,
+  onMoveGroup,
+  onOpen,
+  onRename,
+}: Props) {
   const element = useRef<HTMLCanvasElement>(null);
   const scene = useMemo(() => buildScene(data), [data]);
   /** What to draw, for a movement that started before the notes were arranged again. */
@@ -89,6 +106,10 @@ export default function Canvas({ data, current, onAdd, onMove, onOpen, onRename 
   const titles = useRef<Title[]>([]);
   const [cursor, setCursor] = useState("default");
   const [naming, setNaming] = useState<Naming | null>(null);
+  const [asked, setAsked] = useState<Asked | null>(null);
+  /** The same, for what runs outside of React's own events. */
+  const asking = useRef(asked);
+  asking.current = asked;
 
   const redraw = useCallback(() => {
     if (frame.current) return;
@@ -111,7 +132,10 @@ export default function Canvas({ data, current, onAdd, onMove, onOpen, onRename 
         dark: window.matchMedia("(prefers-color-scheme: dark)").matches,
         current: shown.current.current,
         hovered: hovered.current,
-        selected: selected.current,
+        // While there is a menu, it shows which notes that is about.
+        selected: asking.current
+          ? new Set(asking.current.cards.map((card) => card.id))
+          : selected.current,
         moving: moving.current,
         box: box.current,
       });
@@ -229,20 +253,29 @@ export default function Canvas({ data, current, onAdd, onMove, onOpen, onRename 
       } else if (moving.current) {
         moving.current.x = point.x - pressed.from.x;
         moving.current.y = point.y - pressed.from.y;
-        moving.current.target = groupAt(scene, point.x, point.y, moving.current.ids) ?? null;
+        if (!moving.current.whole) {
+          moving.current.target = groupAt(scene, point.x, point.y, moving.current.ids) ?? null;
+        }
       }
       redraw();
     },
     [locate, redraw, scene],
   );
 
-  /** Puts the notes in hand where they are. */
+  /** Puts the notes or the group in hand where they are. */
   const place = useCallback(
-    (card: Card) => {
+    (card: Card | null) => {
       const held = moving.current;
       press.current = null;
       cancelAnimationFrame(edge.current);
       if (!held) return;
+      // Everything stays under the pointer until the canvas has its new places.
+      const letGo = () => {
+        if (moving.current === held) moving.current = null;
+        redraw();
+      };
+      if (held.whole) return void onMoveGroup(held.whole.id, held.x, held.y).finally(letGo);
+      if (!card) return drop();
       const from = scene.cards.filter((other) => held.ids.has(other.id));
       const { group } = from[0];
       const together = from.every((other) => other.group === group);
@@ -259,13 +292,9 @@ export default function Canvas({ data, current, onAdd, onMove, onOpen, onRename 
       }
       const ids = [card.id, ...from.map((other) => other.id).filter((id) => id !== card.id)];
       selected.current = new Set();
-      // The notes stay under the pointer until the canvas has their new places.
-      void onMove(ids, target, card.x + held.x, card.y + held.y).finally(() => {
-        if (moving.current === held) moving.current = null;
-        redraw();
-      });
+      void onMove(ids, target, card.x + held.x, card.y + held.y).finally(letGo);
     },
-    [drop, onMove, redraw, scene],
+    [drop, onMove, onMoveGroup, redraw, scene],
   );
 
   const zoom = useCallback(
@@ -321,6 +350,15 @@ export default function Canvas({ data, current, onAdd, onMove, onOpen, onRename 
     }
   }, [current, moveTo, redraw, scene]);
 
+  const hadMenu = useRef(false);
+  useEffect(() => {
+    // Shows or lets go of the notes that the menu is about.
+    redraw();
+    // The canvas can't have the keyboard before the box that asks about deleting is gone.
+    if (hadMenu.current && !asked) element.current?.focus();
+    hadMenu.current = asked !== null;
+  }, [asked, redraw]);
+
   useEffect(
     () => () => {
       cancelAnimationFrame(move.current);
@@ -340,6 +378,7 @@ export default function Canvas({ data, current, onAdd, onMove, onOpen, onRename 
     // React listens for the wheel passively, which would let the page scroll as well.
     const onWheel = (event: WheelEvent) => {
       event.preventDefault();
+      setAsked(null);
       const lines = event.deltaMode === WheelEvent.DOM_DELTA_LINE ? 33 : 1;
       // A pinch arrives as small steps with Ctrl held.
       const speed = event.ctrlKey && Math.abs(event.deltaY) < 50 ? 0.01 : 0.002;
@@ -349,6 +388,12 @@ export default function Canvas({ data, current, onAdd, onMove, onOpen, onRename 
 
     const onEscape = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
+      if (asking.current) {
+        event.stopImmediatePropagation();
+        event.preventDefault();
+        setAsked(null);
+        return;
+      }
       if (!selected.current.size && !moving.current && !box.current) return;
       // Goes no further, where it would leave the canvas.
       event.stopImmediatePropagation();
@@ -416,6 +461,8 @@ export default function Canvas({ data, current, onAdd, onMove, onOpen, onRename 
 
   const onPointerDown = (event: PointerEvent<HTMLCanvasElement>) => {
     if (event.button !== 0 || opening.current || moving.current) return;
+    // A click beside the menu only closes it.
+    if (asked) return setAsked(null);
     cancelAnimationFrame(move.current);
     following.current = null;
     event.currentTarget.setPointerCapture(event.pointerId);
@@ -425,6 +472,7 @@ export default function Canvas({ data, current, onAdd, onMove, onOpen, onRename 
       y,
       dragged: false,
       card: cardUnder(x, y),
+      group: targetAt(x, y).title?.group ?? null,
       from: locate(x, y),
       kept: event.shiftKey ? new Set(selected.current) : null,
     };
@@ -450,11 +498,13 @@ export default function Canvas({ data, current, onAdd, onMove, onOpen, onRename 
       if (Math.hypot(across, down) < CLICK_SLACK) return;
       pressed.dragged = true;
       setCursor(pressed.kept ? "crosshair" : "grabbing");
-      const { card } = pressed;
-      if (card && !pressed.kept) {
+      const { card, group } = pressed;
+      if (group && !pressed.kept) {
+        moving.current = { ids: new Set(), x: 0, y: 0, target: null, whole: group };
+      } else if (card && !pressed.kept) {
         if (!selected.current.has(card.id)) selected.current = new Set();
         const ids = selected.current.size ? new Set(selected.current) : new Set([card.id]);
-        moving.current = { ids, x: 0, y: 0, target: null };
+        moving.current = { ids, x: 0, y: 0, target: null, whole: null };
       }
     }
     if (pressed.kept || moving.current) {
@@ -476,7 +526,7 @@ export default function Canvas({ data, current, onAdd, onMove, onOpen, onRename 
     const pressed = press.current;
     if (!pressed) return;
     setCursor("grab");
-    if (moving.current && pressed.card) return place(pressed.card);
+    if (moving.current) return place(pressed.card);
     drop();
     if (pressed.dragged) return;
     const { offsetX, offsetY } = event.nativeEvent;
@@ -503,6 +553,33 @@ export default function Canvas({ data, current, onAdd, onMove, onOpen, onRename 
     moveTo(whole.scale >= READABLE ? whole : { ...point, scale: READABLE * 1.5 });
   };
 
+  /** Offers what can be done with a note, or with all selected notes if it is one of them. */
+  const onContextMenu = (event: MouseEvent<HTMLCanvasElement>) => {
+    // The browser's own menu is of no use here.
+    event.preventDefault();
+    if (opening.current || moving.current || press.current?.dragged) return;
+    // Holding a finger on a note gets here too, and is not a click any more.
+    drop();
+    cancelAnimationFrame(move.current);
+    const { offsetX: x, offsetY: y } = event.nativeEvent;
+    const card = cardUnder(x, y);
+    if (!card) return setAsked(null);
+    if (!selected.current.has(card.id)) selected.current = new Set();
+    const cards = selected.current.size
+      ? scene.cards.filter((other) => selected.current.has(other.id))
+      : [card];
+    setAsked({ cards, x, y });
+  };
+
+  /** Closes the menu, and does what was chosen in it. */
+  const answer = (action?: (ids: number[]) => void) => {
+    if (!asked) return;
+    setAsked(null);
+    if (!action) return;
+    selected.current = new Set();
+    action(asked.cards.map((card) => card.id));
+  };
+
   /** Asks for the title of a new group, where there is nothing yet. */
   const onDoubleClick = (event: MouseEvent<HTMLCanvasElement>) => {
     const { offsetX: x, offsetY: y } = event.nativeEvent;
@@ -519,6 +596,7 @@ export default function Canvas({ data, current, onAdd, onMove, onOpen, onRename 
       <canvas
         aria-label="All notes, by group"
         className="canvas"
+        onContextMenu={onContextMenu}
         onDoubleClick={onDoubleClick}
         onPointerCancel={drop}
         onPointerDown={onPointerDown}
@@ -528,6 +606,15 @@ export default function Canvas({ data, current, onAdd, onMove, onOpen, onRename 
         style={{ cursor }}
         tabIndex={0}
       />
+      {asked && (
+        <NoteMenu
+          asked={asked}
+          key={`${asked.x} ${asked.y}`}
+          onClose={() => answer()}
+          onDelete={() => answer(onDelete)}
+          onMark={(done) => answer((ids) => onMark(ids, done))}
+        />
+      )}
       {naming && (
         <input
           aria-label="Cluster title"
