@@ -18,6 +18,7 @@ type Setup = {
   cards?: Note[];
   titles?: Record<string, string>;
   empty?: CanvasData["empty"];
+  listed?: number[];
   reminders?: { id: number; text: string }[];
   /** How much has to be fetched before the microphone works, in bytes. */
   missing?: number;
@@ -31,6 +32,9 @@ declare global {
       cards: Card[];
       titles: Record<string, string>;
       empty: CanvasData["empty"];
+      listed: number[];
+      /** The name of the file that the dialog for exporting answers with. */
+      file: string | null;
       calls: Call[];
       drawn: string[];
       failing: string | null;
@@ -55,7 +59,7 @@ export const NOTES: Required<Pick<Setup, "cards" | "titles">> = {
 
 /** Stands in for the Rust side. It keeps notes and places, and does no grouping of its own. */
 function pretend(setup: Setup) {
-  const { titles = {}, empty = [], start = {} } = setup;
+  const { titles = {}, empty = [], listed = [], start = {} } = setup;
   const cards = (setup.cards ?? []).map((card) => ({ done: false, ...card }));
   let { reminders = [] } = setup;
   const callbacks: ((message: unknown) => void)[] = [];
@@ -64,6 +68,8 @@ function pretend(setup: Setup) {
     cards,
     titles,
     empty,
+    listed,
+    file: null,
     calls: [] as Call[],
     drawn: [] as string[],
     failing: null,
@@ -76,7 +82,10 @@ function pretend(setup: Setup) {
   };
   window.app = app;
   let next = Math.max(0, ...cards.map((card) => card.id)) + 1;
-  const canvas = () => structuredClone({ cards: app.cards, titles: app.titles, empty: app.empty });
+  const canvas = () => {
+    const { cards, empty, listed, titles } = app;
+    return structuredClone({ cards, empty, listed, titles });
+  };
   const read = (card?: Card) => (card ? { id: card.id, content: card.text } : null);
   let deleted: Card | undefined;
   const answers: Record<string, (details: any) => unknown> = {
@@ -148,6 +157,21 @@ function pretend(setup: Setup) {
       app.cards = app.cards.filter((card) => !ids.includes(card.id));
       return canvas();
     },
+    list_group: ({ id, listed }) => {
+      app.listed = app.listed.filter((other) => other !== id);
+      if (listed) app.listed.push(id);
+      return canvas();
+    },
+    delete_group: ({ id, notes }) => {
+      app.cards = app.cards.filter((card) => !notes.includes(card.id));
+      app.empty = app.empty.filter((other) => other.id !== id);
+      return canvas();
+    },
+    group_text: ({ id }) => {
+      const texts = app.cards.filter((card) => card.group === id).map((card) => card.text);
+      return [app.titles[id], ...texts].join("\n");
+    },
+    export_group: () => app.file,
     rename_group: ({ id, title }) => {
       app.titles[id] = title || "Automatic";
       if (!title) app.empty = app.empty.filter((other) => other.id !== id);
@@ -266,10 +290,13 @@ export class App {
     return this.page.evaluate(() => window.app.drawn);
   }
 
+  async scene() {
+    return buildScene(await this.page.evaluate(() => window.app));
+  }
+
   private async view(): Promise<{ scene: Scene; camera: Camera; width: number; height: number }> {
     const { width, height } = this.page.viewportSize()!;
-    const { cards, titles, empty } = await this.page.evaluate(() => window.app);
-    const scene = buildScene({ cards, titles, empty });
+    const scene = await this.scene();
     return { scene, camera: fit(scene.groups, width, height), width, height };
   }
 

@@ -61,6 +61,13 @@ Drag a group by its title to move all of it. It keeps its shape and its notes, a
 
 Right-click a note to mark it as done or to delete it. A note that is done is faded and struck through, and stays in its place. It no longer reminds you, unless the reminder repeats. The app asks before it deletes a note this way, because that can't be undone. If you have selected several notes, both work on all of them.
 
+Right-click the title of a group, or the space around its notes, for what can be done with all of it:
+
+- **Show as list** puts each note on one line, cut off if it is long. Lines can be clicked, dragged, picked and right-clicked like notes. Each group remembers whether it is a list, and "Show as cards" puts every note back where it was.
+- **Copy all notes** puts the title and every note with its date on the clipboard.
+- **Export** saves the same as a Word document or, if you choose that under "Save as type", as a text file.
+- **Delete cluster** deletes the group and every note in it, for good. The app warns you before it does.
+
 ## Notes by voice
 
 Hold `Ctrl+M` or the microphone button, talk, and let go. After a short press it listens until the next one, or until nobody has said anything for a minute. The words appear where the caret is while you talk. Leaving the page also stops it, and the last words still go to the note they were said for.

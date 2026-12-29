@@ -1,4 +1,5 @@
 mod arrange;
+mod export;
 mod links;
 mod meaning;
 mod microphone;
@@ -167,6 +168,43 @@ fn mark_notes(ids: Vec<i64>, done: bool, state: State<'_, AppState>) -> Result<C
     // A note that is done has fewer reminders.
     let _ = state.reminders.send(());
     state.notes(notes::canvas)
+}
+
+#[tauri::command(async)]
+fn list_group(id: i64, listed: bool, state: State<'_, AppState>) -> Result<Canvas, String> {
+    state.notes(|connection| notes::list_group(connection, id, listed))?;
+    state.notes(notes::canvas)
+}
+
+/// Deletes a group together with the notes that the warning was about.
+#[tauri::command(async)]
+fn delete_group(id: i64, notes: Vec<i64>, state: State<'_, AppState>) -> Result<Canvas, String> {
+    state.worker.by_hand(|connection| notes::delete_group(connection, id, &notes))?;
+    state.notes(notes::canvas)
+}
+
+/// All notes of a group as text, for the clipboard.
+#[tauri::command(async)]
+fn group_text(id: i64, state: State<'_, AppState>) -> Result<String, String> {
+    Ok(state.notes(|connection| notes::contents(connection, id))?.text())
+}
+
+/// Asks where to save the notes of a group, and as what. Returns the name of the file, or None if
+/// nothing was saved.
+#[tauri::command]
+async fn export_group(id: i64, app: AppHandle) -> Result<Option<String>, String> {
+    // The dialog stays open for as long as someone likes, which must not hold up anything else.
+    tauri::async_runtime::spawn_blocking(move || {
+        let contents = app.state::<AppState>().notes(|connection| notes::contents(connection, id))?;
+        let mut dialog = export::dialog(&contents.title);
+        if let Some(window) = app.get_webview_window("main") {
+            dialog = dialog.set_parent(&window);
+        }
+        let Some(chosen) = dialog.save_file() else { return Ok(None) };
+        contents.save(&chosen).map(Some).map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 /// Starts a group that has a title and no notes yet.
@@ -513,6 +551,10 @@ pub fn run() {
             mark_notes,
             rename_group,
             add_group,
+            list_group,
+            delete_group,
+            group_text,
+            export_group,
             set_shortcut,
             set_pinned,
             set_transparency,
