@@ -29,7 +29,7 @@ user32.IsWindowVisible.argtypes = [ctypes.c_void_p]
 CTRL, SHIFT, ESCAPE, SPACE, MINUS, M, N, P, ENTER = (
     0x11, 0x10, 0x1B, 0x20, 0xBD, 0x4D, 0x4E, 0x50, 0x0D
 )
-ZERO, TAB, UP, DOWN = 0x30, 0x09, 0x26, 0x28
+ZERO, TAB, UP, DOWN, ALT, S = 0x30, 0x09, 0x26, 0x28, 0x12, 0x53
 TITLE = "Notecluster"
 READ_PAGES = "SELECT count(*) FROM links WHERE title LIKE '%Tulip%'"
 # The app was called Project Thread at first, and keeps its notes in the folder of that name.
@@ -401,6 +401,18 @@ def title_of(group):
     return x, y - 14
 
 
+def cluster(title):
+    """The id of a group, and its title and notes in the order they are exported."""
+    group = number(f"SELECT id FROM groups WHERE title = '{title}'")
+    connection = sqlite3.connect(DATABASE)
+    texts = [text for text, in connection.execute(
+        "SELECT n.content FROM notes n JOIN places p ON p.note_id = n.id"
+        f" WHERE p.group_id = {group} AND n.deleted_at IS NULL ORDER BY n.id"
+    )]
+    connection.close()
+    return group, [title, *texts]
+
+
 def export(title, name, picture, as_text=False):
     """Exports a group through the dialog that Windows shows, or closes that without a name."""
     right_click(title)
@@ -422,10 +434,13 @@ def export(title, name, picture, as_text=False):
         # The kind of file comes after its name, and starts at Word.
         press(TAB)
         time.sleep(0.3)
-        press(DOWN)
+        # Its first letter picks "Text file". Enter does nothing there, but Alt+S is the Save button.
+        write("t")
         time.sleep(0.5)
         screenshot(f"{picture} chosen")
-    press(ENTER)
+        press(ALT, S)
+    else:
+        press(ENTER)
     wait("dialog for exporting closes", lambda: not dialog())
     time.sleep(0.5)
     screenshot(f"{picture} done")
@@ -433,14 +448,7 @@ def export(title, name, picture, as_text=False):
 
 def whole_cluster():
     """Copies, exports, lists and deletes a group with its menu."""
-    group = number("SELECT id FROM groups WHERE title = 'my planets'")
-    connection = sqlite3.connect(DATABASE)
-    texts = [text for text, in connection.execute(
-        "SELECT n.content FROM notes n JOIN places p ON p.note_id = n.id"
-        f" WHERE p.group_id = {group} AND n.deleted_at IS NULL ORDER BY n.id"
-    )]
-    connection.close()
-
+    group, texts = cluster("my planets")
     title = title_of(group)
     right_click(title)
     screenshot("menu of a cluster")
@@ -450,15 +458,15 @@ def whole_cluster():
     time.sleep(1)
     screenshot("notes copied")
 
-    def check(what, text):
+    def check(what, text, texts=texts):
         at = 0
-        for part in ["my planets", *texts]:
+        for part in texts:
             found = text.find(part, at)
             if found < 0:
                 screenshot("failure")
                 sys.exit(f"FAILED: {what} lacks {part!r}, or not in this order: {text!r}")
             at = found + len(part)
-        print(f"{what}: title and {len(texts)} notes in order", flush=True)
+        print(f"{what}: title and {len(texts) - 1} notes in order", flush=True)
 
     # Not read with a window of its own, which would take the keyboard from the app.
     command = ["powershell", "-NoProfile", "-Command", "Get-Clipboard -Raw"]
@@ -479,8 +487,6 @@ def whole_cluster():
         sys.exit("FAILED: closing the dialog hid the window")
     export(title, str(folder / "typed.txt"), "export with a typed ending")
     check("text file", saved("typed.txt").read_text(encoding="utf-8-sig"))
-    export(title, str(folder / "chosen"), "export as text", as_text=True)
-    check("chosen text file", saved("chosen.txt").read_text(encoding="utf-8-sig"))
     # Without an ending, it becomes a Word document.
     export(title, str(folder / "planets"), "export as a document")
     document = zipfile.ZipFile(saved("planets.docx")).read("word/document.xml")
@@ -503,7 +509,7 @@ def whole_cluster():
 
     count = "SELECT count(*) FROM notes WHERE deleted_at IS NULL"
     before = number(count)
-    for keys, left in ([ENTER], before), ([TAB, ENTER], before - len(texts)):
+    for keys, left in ([ENTER], before), ([TAB, ENTER], before - len(texts) + 1):
         right_click(title)
         press(UP)
         press(ENTER)
@@ -516,6 +522,10 @@ def whole_cluster():
     if number(f"SELECT count(*) FROM groups WHERE id = {group}"):
         sys.exit("FAILED: the deleted cluster is still there")
     screenshot("canvas without the cluster")
+
+    other, texts = cluster("travel")
+    export(title_of(other), str(folder / "chosen"), "export as text", as_text=True)
+    check("chosen text file", saved("chosen.txt").read_text(encoding="utf-8-sig"), texts)
 
 
 def pin_and_transparency():
