@@ -27,7 +27,7 @@ user32.IsWindowVisible.argtypes = [ctypes.c_void_p]
 CTRL, SHIFT, ESCAPE, SPACE, MINUS, M, N, P, ENTER = (
     0x11, 0x10, 0x1B, 0x20, 0xBD, 0x4D, 0x4E, 0x50, 0x0D
 )
-ZERO = 0x30
+ZERO, TAB, DOWN = 0x30, 0x09, 0x28
 TITLE = "Notecluster"
 READ_PAGES = "SELECT count(*) FROM links WHERE title LIKE '%Tulip%'"
 # The app was called Project Thread at first, and keeps its notes in the folder of that name.
@@ -86,8 +86,9 @@ def explain():
     held = [key for key in range(1, 255) if user32.GetAsyncKeyState(key) & 0x8000]
     print("keys held:", held, flush=True)
     connection = sqlite3.connect(DATABASE)
-    for table in ("notes", "links", "reminders"):
+    for table in ("notes", "links", "reminders", "places"):
         print(f"{table}:", connection.execute(f"SELECT * FROM {table}").fetchall(), flush=True)
+    print("groups:", connection.execute("SELECT id, title, x, y FROM groups").fetchall(), flush=True)
     connection.close()
 
 
@@ -222,6 +223,14 @@ def click(spot):
     time.sleep(0.3)
 
 
+def right_click(spot):
+    user32.SetCursorPos(*spot)
+    time.sleep(0.3)
+    user32.mouse_event(8, 0, 0, 0, 0)
+    user32.mouse_event(16, 0, 0, 0, 0)
+    time.sleep(0.5)
+
+
 def spread():
     """Shows every note on the canvas, and returns their places and where a place is on screen."""
     press(ZERO)
@@ -330,6 +339,55 @@ def groups_by_hand():
     wait("loose notes move to the title they fit", lambda: number(joined) == 2, seconds=40)
     time.sleep(1)
     screenshot("canvas with a title of its own")
+
+
+def done_deleted_and_moved():
+    """Marks a note as done, deletes another, and drags a group by its title, all on the canvas."""
+    places, on_screen = spread()
+    group = number("SELECT id FROM groups WHERE title = 'my planets'")
+    done, deleted = [note for note in places if places[note][0] == group][:2]
+    right_click(on_screen(*places[done][1:]))
+    screenshot("menu of a note")
+    press(ENTER)
+    wait("note marked as done", lambda: number(f"SELECT done FROM notes WHERE id = {done}") == 1)
+    time.sleep(0.5)
+    screenshot("a note that is done")
+
+    count = "SELECT count(*) FROM notes WHERE deleted_at IS NULL"
+    before = number(count)
+    for keys, left in ([ENTER], before), ([TAB, ENTER], before - 1):
+        # The box starts at Cancel, and Delete is next to it.
+        right_click(on_screen(*places[deleted][1:]))
+        press(DOWN)
+        press(ENTER)
+        time.sleep(0.5)
+        screenshot("asking before deleting")
+        for key in keys:
+            press(key)
+        wait(f"{left} notes left of {before}", lambda: number(count) == left)
+        time.sleep(1)
+    if number(f"SELECT deleted_at IS NULL FROM notes WHERE id = {deleted}"):
+        sys.exit("FAILED: another note was deleted")
+
+    places, on_screen = spread()
+    if deleted in places:
+        sys.exit("FAILED: the deleted note still has a place")
+    members = [(x, y) for other, x, y in places.values() if other == group]
+    middle = (min(x for x, _ in members) + max(x for x, _ in members)) / 2
+    x, y = on_screen(middle, min(y for _, y in members) - 80 - 24)
+    frame = place()
+    drag((x, y - 14), (frame.right - 45, frame.bottom - 45), "moving a group")
+
+    def distances():
+        now, _ = spread()
+        moved = {(now[n][1] - x, now[n][2] - y) for n, (g, x, y) in places.items() if g == group}
+        stayed = all(now[note] == spot for note, spot in places.items() if spot[0] != group)
+        return moved if stayed and all(now[note][0] == places[note][0] for note in places) else set()
+
+    wait("group moved as a whole", lambda: len(distances()) == 1 and distances() != {(0, 0)})
+    if number(f"SELECT count(*) FROM groups WHERE id = {group} AND title = 'my planets'") != 1:
+        sys.exit("FAILED: the moved group lost its name")
+    screenshot("canvas after moving a group")
 
 
 def pin_and_transparency():
@@ -534,6 +592,7 @@ def main():
     time.sleep(1)
     screenshot("canvas with a link")
     groups_by_hand()
+    done_deleted_and_moved()
     press(ESCAPE)
     time.sleep(0.5)
     press(ESCAPE)

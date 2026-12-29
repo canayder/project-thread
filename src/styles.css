@@ -60,6 +60,86 @@ textarea {
   background: var(--paper);
 }
 
+.menu {
+  position: fixed;
+  z-index: 3;
+  width: 184px;
+  padding: 4px;
+  border: 1px solid light-dark(#dedede, #38383b);
+  border-radius: 8px;
+  outline: 0;
+  font-size: 14px;
+  background: var(--paper);
+  box-shadow: 0 4px 16px rgb(0 0 0 / 0.18);
+}
+
+.menu button {
+  display: block;
+  width: 100%;
+  padding: 5px 12px;
+  border-radius: 5px;
+  outline: 0;
+  text-align: left;
+}
+
+.menu button:is(:hover, :focus-visible) {
+  background: var(--hover);
+}
+
+.confirm {
+  width: 340px;
+  padding: 20px 24px;
+  border: 1px solid light-dark(#dedede, #38383b);
+  border-radius: 12px;
+  font-size: 14px;
+  color: var(--ink);
+  background: var(--paper);
+  box-shadow: 0 8px 32px rgb(0 0 0 / 0.25);
+}
+
+.confirm::backdrop {
+  background: rgb(0 0 0 / 0.25);
+}
+
+.confirm h2 {
+  margin: 0 0 8px;
+  font-size: 17px;
+  font-weight: 600;
+}
+
+.confirm p {
+  margin: 0 0 8px;
+  color: var(--quiet);
+}
+
+.confirm .text {
+  display: -webkit-box;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  white-space: pre-line;
+  color: var(--ink);
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+}
+
+.confirm div {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 16px;
+}
+
+.confirm button {
+  padding: 5px 16px;
+  border-radius: 6px;
+  background: var(--hover);
+}
+
+.confirm .delete {
+  color: light-dark(#ffffff, #1c1c1e);
+  background: var(--error);
+}
+
 .handle {
   position: relative;
   z-index: 2;

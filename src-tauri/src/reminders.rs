@@ -32,6 +32,9 @@ pub struct Due {
     pub text: String,
 }
 
+/// A note that is done only reminds of things that come back, like a ticked line in a note.
+const WANTED: &str = "n.deleted_at IS NULL AND (NOT n.done OR r.repeats IS NOT NULL)";
+
 pub fn now() -> NaiveDateTime {
     Local::now().naive_local()
 }
@@ -81,8 +84,8 @@ pub fn update(
 pub fn of_note(connection: &Connection, note: i64) -> rusqlite::Result<Vec<Reminder>> {
     connection
         .prepare_cached(&format!(
-            "SELECT id, {NEXT}, repeats FROM reminders
-             WHERE note_id = ?1 AND {NEXT} IS NOT NULL ORDER BY 2"
+            "SELECT r.id, {NEXT}, r.repeats FROM reminders r JOIN notes n ON n.id = r.note_id
+             WHERE n.id = ?1 AND {WANTED} AND {NEXT} IS NOT NULL ORDER BY 2"
         ))?
         .query_map([note], |row| {
             let at: NaiveDateTime = row.get(1)?;
@@ -115,7 +118,7 @@ fn due(connection: &Connection, now: NaiveDateTime) -> rusqlite::Result<Vec<Due>
     connection
         .prepare_cached(&format!(
             "SELECT r.id, n.id, n.content, r.line FROM reminders r JOIN notes n ON n.id = r.note_id
-             WHERE n.deleted_at IS NULL AND {NEXT} <= ?1 ORDER BY {NEXT}"
+             WHERE {WANTED} AND {NEXT} <= ?1 ORDER BY {NEXT}"
         ))?
         .query_map([now], |row| {
             let content = links::with_titles(row.get_ref(2)?.as_str()?, &pages);
@@ -159,7 +162,7 @@ fn next(connection: &Connection) -> rusqlite::Result<Option<NaiveDateTime>> {
     connection
         .prepare_cached(&format!(
             "SELECT min({NEXT}) FROM reminders r JOIN notes n ON n.id = r.note_id
-             WHERE n.deleted_at IS NULL"
+             WHERE {WANTED}"
         ))?
         .query_row([], |row| row.get(0))
 }
@@ -337,6 +340,35 @@ mod tests {
         assert_eq!(next(&connection)?, None);
         notes::restore(&connection, 1)?;
         assert_eq!(due(&connection, at("2026-12-28 10:00"))?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_note_that_is_done_only_reminds_of_what_comes_back() -> TestResult {
+        let connection = notebook()?;
+        let text = "Dentist, remind me tomorrow\nVitamins, remind me every day at 10";
+        write(&connection, text, "2026-12-26 10:30")?;
+        assert_eq!(texts(&connection)?.len(), 2);
+        notes::mark(&connection, &[1], true)?;
+        assert_eq!(texts(&connection)?, ["Reminder: Sun 27 Dec, 10:00, every day"]);
+        assert_eq!(next(&connection)?, Some(at("2026-12-27 10:00")));
+        assert!(due(&connection, at("2026-12-27 09:30"))?.is_empty());
+        assert_eq!(show(&connection, "2026-12-27 10:00")?.len(), 1);
+
+        // When it turns out not to be done, the reminder is there again.
+        notes::mark(&connection, &[1], false)?;
+        assert_eq!(due(&connection, at("2026-12-27 10:30"))?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn notes_deleted_on_the_canvas_stay_quiet() -> TestResult {
+        let connection = notebook()?;
+        write(&connection, "Dentist, remind me every day", "2026-12-26 10:00")?;
+        notes::delete_many(&connection, &[1])?;
+        assert!(due(&connection, at("2026-12-28 10:00"))?.is_empty());
+        assert_eq!(next(&connection)?, None);
+        assert!(texts(&connection)?.is_empty());
         Ok(())
     }
 
