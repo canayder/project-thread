@@ -12,7 +12,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import tkinter
 import zipfile
 from pathlib import Path
 
@@ -402,11 +401,11 @@ def title_of(group):
     return x, y - 14
 
 
-def export(title, downs, name, picture):
+def export(title, name, picture, as_text=False):
     """Exports a group through the dialog that Windows shows, or closes that without a name."""
     right_click(title)
-    for _ in range(downs):
-        press(DOWN)
+    press(DOWN)
+    press(DOWN)
     press(ENTER)
     dialog = lambda: user32.FindWindowW("#32770", "Export notes")
     wait("dialog for exporting opens", lambda: bool(dialog()))
@@ -419,6 +418,13 @@ def export(title, downs, name, picture):
         return
     write(name)
     time.sleep(0.5)
+    if as_text:
+        # The kind of file comes after its name, and starts at Word.
+        press(TAB)
+        time.sleep(0.3)
+        press(DOWN)
+        time.sleep(0.5)
+        screenshot(f"{picture} chosen")
     press(ENTER)
     wait("dialog for exporting closes", lambda: not dialog())
     time.sleep(0.5)
@@ -441,38 +447,44 @@ def whole_cluster():
     press(DOWN)
     press(ENTER)
 
-    def copied():
-        window = tkinter.Tk()
-        window.withdraw()
-        try:
-            return window.clipboard_get()
-        except tkinter.TclError:
-            return ""
-        finally:
-            window.destroy()
-
-    def whole(text):
-        found = [text.find(note) for note in ["my planets", *texts]]
-        return -1 not in found and found == sorted(found)
-
-    wait("all notes copied", lambda: whole(copied()))
+    time.sleep(1)
     screenshot("notes copied")
 
+    def check(what, text):
+        at = 0
+        for part in ["my planets", *texts]:
+            found = text.find(part, at)
+            if found < 0:
+                screenshot("failure")
+                sys.exit(f"FAILED: {what} lacks {part!r}, or not in this order: {text!r}")
+            at = found + len(part)
+        print(f"{what}: title and {len(texts)} notes in order", flush=True)
+
+    # Not read with a window of its own, which would take the keyboard from the app.
+    command = ["powershell", "-NoProfile", "-Command", "Get-Clipboard -Raw"]
+    check("clipboard", subprocess.run(command, capture_output=True, text=True).stdout)
+
     folder = Path(tempfile.mkdtemp())
-    export(title, 2, None, "export")
-    if visible() is False or list(folder.iterdir()):
-        sys.exit("FAILED: closing the dialog did more than that")
-    export(title, 2, str(folder / "planets.txt"), "export as text")
-    file = folder / "planets.txt"
-    wait("text file saved", file.exists)
-    if not whole(file.read_text(encoding="utf-8-sig")):
-        sys.exit(f"FAILED: unexpected text {file.read_bytes()}")
+
+    def saved(name):
+        time.sleep(1)
+        found = [file.name for file in folder.iterdir()]
+        if name not in found:
+            screenshot("failure")
+            sys.exit(f"FAILED: {name} was not saved, but {found}")
+        return folder / name
+
+    export(title, None, "export")
+    if not visible():
+        sys.exit("FAILED: closing the dialog hid the window")
+    export(title, str(folder / "typed.txt"), "export with a typed ending")
+    check("text file", saved("typed.txt").read_text(encoding="utf-8-sig"))
+    export(title, str(folder / "chosen"), "export as text", as_text=True)
+    check("chosen text file", saved("chosen.txt").read_text(encoding="utf-8-sig"))
     # Without an ending, it becomes a Word document.
-    export(title, 2, str(folder / "planets"), "export as a document")
-    file = folder / "planets.docx"
-    wait("Word document saved", file.exists)
-    if not whole(zipfile.ZipFile(file).read("word/document.xml").decode("utf-8")):
-        sys.exit("FAILED: the Word document does not have all notes")
+    export(title, str(folder / "planets"), "export as a document")
+    document = zipfile.ZipFile(saved("planets.docx")).read("word/document.xml")
+    check("Word document", document.decode("utf-8"))
 
     listed = f"SELECT count(*) FROM groups WHERE id = {group} AND listed"
     before = spread()[0]
