@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent, type PointerEvent } from "react";
-import NoteMenu, { type Asked } from "./NoteMenu";
+import ClusterMenu from "./ClusterMenu";
+import NoteMenu from "./NoteMenu";
 import {
   buildScene,
   cardAt,
@@ -16,9 +17,9 @@ import {
   type Box,
   type Camera,
   type CanvasData,
-  type Card,
   type Group,
   type Moving,
+  type Placed,
   type Title,
 } from "./scene";
 
@@ -34,7 +35,15 @@ type Props = {
   onDelete: (ids: number[]) => void;
   onRename: (id: number, title: string) => void;
   onAdd: (title: string, x: number, y: number) => void;
+  onList: (id: number, listed: boolean) => void;
+  onCopyGroup: (id: number) => void;
+  onExportGroup: (id: number) => void;
+  /** Deletes a group with these notes, which are all that someone was warned about. */
+  onDeleteGroup: (id: number, notes: number[]) => void;
 };
+
+/** The notes, or the whole group, that were right-clicked, and where in the window. */
+type Asked = { cards: Placed[]; group: Group | null; x: number; y: number };
 
 /** The title being typed, in window pixels. A new group has no id, and goes to `at`. */
 type Naming = {
@@ -55,7 +64,7 @@ type Press = {
   y: number;
   dragged: boolean;
   /** The note it began on, which a drag moves. */
-  card: Card | null;
+  card: Placed | null;
   /** The group whose title it began on, which a drag moves as a whole. */
   group: Group | null;
   /** Where in the canvas it began. */
@@ -78,7 +87,11 @@ export default function Canvas({
   data,
   current,
   onAdd,
+  onCopyGroup,
   onDelete,
+  onDeleteGroup,
+  onExportGroup,
+  onList,
   onMark,
   onMove,
   onMoveGroup,
@@ -104,6 +117,8 @@ export default function Canvas({
   const opened = useRef(false);
   const opening = useRef(false);
   const titles = useRef<Title[]>([]);
+  /** The group that was just turned into a list or back. */
+  const turned = useRef<number | null>(null);
   const [cursor, setCursor] = useState("default");
   const [naming, setNaming] = useState<Naming | null>(null);
   const [asked, setAsked] = useState<Asked | null>(null);
@@ -136,6 +151,7 @@ export default function Canvas({
         selected: asking.current
           ? new Set(asking.current.cards.map((card) => card.id))
           : selected.current,
+        asked: asking.current?.group?.id ?? null,
         moving: moving.current,
         box: box.current,
       });
@@ -182,7 +198,7 @@ export default function Canvas({
 
   /** The note or group that a click at a point in the window would go to. */
   const targetAt = useCallback(
-    (x: number, y: number): { card?: Card; group?: Group; title?: Title } => {
+    (x: number, y: number): { card?: Placed; group?: Group; title?: Title } => {
       const title = titles.current.find(
         (other) => x > other.left - 8 && x < other.right + 8 && y > other.y - 20 && y < other.y + 8,
       );
@@ -199,7 +215,9 @@ export default function Canvas({
   const cardUnder = (x: number, y: number) => {
     if (targetAt(x, y).title) return null;
     const point = locate(x, y);
-    return cardAt(scene, point.x, point.y) ?? null;
+    const card = cardAt(scene, point.x, point.y);
+    // The lines of a list are too thin to pick one from far away.
+    return card && !(card.row && camera.current.scale < READABLE) ? card : null;
   };
 
   const openCard = useCallback(
@@ -207,7 +225,7 @@ export default function Canvas({
       const card = scene.cards.find((other) => other.id === id);
       if (!card || opening.current) return;
       opening.current = true;
-      const scale = element.current!.clientWidth / CARD.width;
+      const scale = element.current!.clientWidth / card.width;
       moveTo({ x: card.x, y: card.y, scale }, () => onOpen(id));
     },
     [moveTo, onOpen, scene],
@@ -244,10 +262,10 @@ export default function Canvas({
         selected.current = new Set(pressed.kept);
         for (const card of scene.cards) {
           const touched =
-            card.x + CARD.width / 2 > inside.left &&
-            card.x - CARD.width / 2 < inside.right &&
-            card.y + CARD.height / 2 > inside.top &&
-            card.y - CARD.height / 2 < inside.bottom;
+            card.x + card.width / 2 > inside.left &&
+            card.x - card.width / 2 < inside.right &&
+            card.y + card.height / 2 > inside.top &&
+            card.y - card.height / 2 < inside.bottom;
           if (touched) selected.current.add(card.id);
         }
       } else if (moving.current) {
@@ -264,8 +282,9 @@ export default function Canvas({
 
   /** Puts the notes or the group in hand where they are. */
   const place = useCallback(
-    (card: Card | null) => {
+    (card: Placed | null) => {
       const held = moving.current;
+      const pressed = press.current;
       press.current = null;
       cancelAnimationFrame(edge.current);
       if (!held) return;
@@ -275,7 +294,7 @@ export default function Canvas({
         redraw();
       };
       if (held.whole) return void onMoveGroup(held.whole.id, held.x, held.y).finally(letGo);
-      if (!card) return drop();
+      if (!card || !pressed) return drop();
       const from = scene.cards.filter((other) => held.ids.has(other.id));
       const { group } = from[0];
       const together = from.every((other) => other.group === group);
@@ -292,7 +311,9 @@ export default function Canvas({
       }
       const ids = [card.id, ...from.map((other) => other.id).filter((id) => id !== card.id)];
       selected.current = new Set();
-      void onMove(ids, target, card.x + held.x, card.y + held.y).finally(letGo);
+      // A line of a list is much wider than a card, so there the pointer says where it goes.
+      const { x, y } = card.row ? pressed.from : card;
+      void onMove(ids, target, x + held.x, y + held.y).finally(letGo);
     },
     [drop, onMove, onMoveGroup, redraw, scene],
   );
@@ -327,6 +348,19 @@ export default function Canvas({
     const { clientWidth: width, clientHeight: height } = canvas;
     const card = scene.cards.find((other) => other.id === current);
     if (opened.current) {
+      const group = scene.groups.find((other) => other.id === turned.current);
+      turned.current = null;
+      if (group) {
+        // A list is elsewhere than its cards were, so its start may have gone out of sight.
+        const { x, y, scale } = camera.current;
+        const middle = (group.left + group.right) / 2;
+        const start = (group.top - y) * scale + height / 2;
+        if (Math.abs(middle - x) * scale > width / 2 || start < 0 || start > height - 40) {
+          following.current = null;
+          moveTo({ x: middle, y: group.top + (height / 2 - 100) / scale, scale });
+          return;
+        }
+      }
       // The notes were arranged again. Only follow the note this view was opened on.
       const before = following.current;
       if (card && before && (before.x !== card.x || before.y !== card.y)) {
@@ -340,7 +374,7 @@ export default function Canvas({
     opened.current = true;
     canvas.focus();
     if (card) {
-      camera.current = { x: card.x, y: card.y, scale: width / CARD.width };
+      camera.current = { x: card.x, y: card.y, scale: width / card.width };
       following.current = { x: card.x, y: card.y, scale: 0.8 };
       moveTo(following.current);
     } else {
@@ -553,7 +587,10 @@ export default function Canvas({
     moveTo(whole.scale >= READABLE ? whole : { ...point, scale: READABLE * 1.5 });
   };
 
-  /** Offers what can be done with a note, or with all selected notes if it is one of them. */
+  /**
+   * Offers what can be done with a note, or with all selected notes if it is one of them. Beside
+   * the notes, it is about the whole group.
+   */
   const onContextMenu = (event: MouseEvent<HTMLCanvasElement>) => {
     // The browser's own menu is of no use here.
     event.preventDefault();
@@ -563,12 +600,24 @@ export default function Canvas({
     cancelAnimationFrame(move.current);
     const { offsetX: x, offsetY: y } = event.nativeEvent;
     const card = cardUnder(x, y);
-    if (!card) return setAsked(null);
+    if (!card) {
+      const { title } = targetAt(x, y);
+      const point = locate(x, y);
+      const group = title ? title.group : groupAt(scene, point.x, point.y);
+      return setAsked(group && group.id !== null ? { cards: [], group, x, y } : null);
+    }
     if (!selected.current.has(card.id)) selected.current = new Set();
     const cards = selected.current.size
       ? scene.cards.filter((other) => selected.current.has(other.id))
       : [card];
-    setAsked({ cards, x, y });
+    setAsked({ cards, group: null, x, y });
+  };
+
+  /** Closes the menu of a group, and does what was chosen in it. */
+  const answerFor = (action: (id: number, group: Group) => void) => {
+    if (!asked?.group || asked.group.id === null) return;
+    setAsked(null);
+    action(asked.group.id, asked.group);
   };
 
   /** Closes the menu, and does what was chosen in it. */
@@ -606,13 +655,38 @@ export default function Canvas({
         style={{ cursor }}
         tabIndex={0}
       />
-      {asked && (
+      {asked && !asked.group && (
         <NoteMenu
-          asked={asked}
+          cards={asked.cards}
           key={`${asked.x} ${asked.y}`}
           onClose={() => answer()}
           onDelete={() => answer(onDelete)}
           onMark={(done) => answer((ids) => onMark(ids, done))}
+          x={asked.x}
+          y={asked.y}
+        />
+      )}
+      {asked?.group && (
+        <ClusterMenu
+          group={asked.group}
+          key={`${asked.x} ${asked.y}`}
+          onClose={() => setAsked(null)}
+          onCopy={() => answerFor(onCopyGroup)}
+          onDelete={() =>
+            answerFor((id, { cards }) => {
+              selected.current = new Set();
+              onDeleteGroup(id, cards.map((card) => card.id));
+            })
+          }
+          onExport={() => answerFor(onExportGroup)}
+          onList={(listed) =>
+            answerFor((id) => {
+              turned.current = id;
+              onList(id, listed);
+            })
+          }
+          x={asked.x}
+          y={asked.y}
         />
       )}
       {naming && (

@@ -23,6 +23,8 @@ type Page = { id: number | null; text: string; saved: string };
 
 const SAVE_DELAY = 300;
 const MATCH_DELAY = 80;
+/** How long the canvas says that something worked. */
+const SAID_TIME = 3000;
 
 const blankPage = (): Page => ({ id: null, text: "", saved: "" });
 const pageOf = (note: Note): Page => ({ id: note.id, text: note.content, saved: note.content });
@@ -49,6 +51,8 @@ export default function App() {
   const [asking, setAsking] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [canvas, setCanvas] = useState<CanvasData | null>(null);
+  /** What just worked, on the canvas. */
+  const [said, setSaid] = useState<string | null>(null);
   const openingCanvas = useRef(false);
   const onCanvas = useRef(false);
   /** Notes deleted on the canvas. Words that were still on their way must not bring one back. */
@@ -250,10 +254,11 @@ export default function App() {
     [change],
   );
 
-  const deleteNotes = useCallback(
-    (ids: number[]) =>
+  /** Deletes notes from the canvas for good, one way or another. */
+  const lose = useCallback(
+    (ids: number[], command: string, details: Record<string, unknown>) =>
       void attempt(async () => {
-        const notes = await invoke<CanvasData>("delete_notes", { ids });
+        const notes = await invoke<CanvasData>(command, details);
         ids.forEach((id) => gone.current.add(id));
         const { id } = page.current;
         flushSync(() => {
@@ -269,6 +274,45 @@ export default function App() {
       }),
     [attempt],
   );
+
+  const deleteNotes = useCallback(
+    (ids: number[]) => lose(ids, "delete_notes", { ids }),
+    [lose],
+  );
+
+  const deleteGroup = useCallback(
+    (id: number, notes: number[]) => lose(notes, "delete_group", { id, notes }),
+    [lose],
+  );
+
+  const listGroup = useCallback(
+    (id: number, listed: boolean) => void change("list_group", { id, listed }),
+    [change],
+  );
+
+  const copyGroup = useCallback(
+    (id: number) =>
+      void attempt(async () => {
+        await navigator.clipboard.writeText(await invoke<string>("group_text", { id }));
+        setSaid("All notes copied");
+      }),
+    [attempt],
+  );
+
+  const exportGroup = useCallback(
+    (id: number) =>
+      void attempt(async () => {
+        const file = await invoke<string | null>("export_group", { id });
+        if (file !== null) setSaid(`Saved as ${file}`);
+      }),
+    [attempt],
+  );
+
+  useEffect(() => {
+    if (said === null) return;
+    const timer = window.setTimeout(() => setSaid(null), SAID_TIME);
+    return () => window.clearTimeout(timer);
+  }, [said]);
 
   const renameGroup = useCallback(
     (id: number, title: string) => void change("rename_group", { id, title }),
@@ -475,13 +519,21 @@ export default function App() {
           current={page.current.id}
           data={canvas}
           onAdd={addGroup}
+          onCopyGroup={copyGroup}
           onDelete={deleteNotes}
+          onDeleteGroup={deleteGroup}
+          onExportGroup={exportGroup}
+          onList={listGroup}
           onMark={markNotes}
           onMove={moveNotes}
           onMoveGroup={moveGroup}
           onOpen={openFromCanvas}
           onRename={renameGroup}
         />
+      )}
+
+      {canvas && (
+        <div aria-live="polite">{said !== null && <p className="said">{said}</p>}</div>
       )}
 
       <div className="handle" data-tauri-drag-region>

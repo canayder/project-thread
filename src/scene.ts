@@ -6,11 +6,13 @@ export type Card = {
   y: number;
   done: boolean;
 };
-/** `empty` holds the places of groups that have a title and no notes. */
 export type CanvasData = {
   cards: Card[];
   titles: Record<string, string>;
+  /** The places of groups that have a title and no notes. */
   empty: { id: number; x: number; y: number }[];
+  /** The groups that are shown as a list. */
+  listed: number[];
 };
 
 /** The canvas point in the middle of the window, and how many pixels one canvas unit takes. */
@@ -19,6 +21,8 @@ export type Camera = { x: number; y: number; scale: number };
 // Must match CARD and GAP in src-tauri/src/arrange.rs.
 export const CARD = { width: 240, height: 160 };
 export const GAP = 24;
+/** A note in a list. */
+export const ROW = { width: 504, height: 36 };
 
 export const MIN_SCALE = 0.02;
 export const MAX_SCALE = 1.8;
@@ -55,67 +59,118 @@ const DARK: Theme = {
 };
 const HUES = [145, 215, 35, 280, 185, 340, 60, 250];
 
-type Placed = Card & { full?: string[]; large?: string[] };
+/** A note where it is drawn, which in a list is not its own place. */
+export type Placed = Card & {
+  width: number;
+  height: number;
+  row: boolean;
+  full?: string[];
+  large?: string[];
+};
 export type Group = {
   id: number | null;
   title: string;
   cards: Placed[];
-  left: number;
-  top: number;
-  right: number;
-  bottom: number;
-};
+  listed: boolean;
+} & Box;
 
 export type Scene = { cards: Placed[]; groups: Group[] };
 
-const around = ({ x, y }: { x: number; y: number }) => ({
-  left: x - CARD.width / 2,
-  top: y - CARD.height / 2,
-  right: x + CARD.width / 2,
-  bottom: y + CARD.height / 2,
+const around = ({ x, y }: { x: number; y: number }, { width, height } = CARD): Box => ({
+  left: x - width / 2,
+  top: y - height / 2,
+  right: x + width / 2,
+  bottom: y + height / 2,
 });
 
+const surround = (boxes: Box[]): Box => ({
+  left: Math.min(...boxes.map((box) => box.left)),
+  top: Math.min(...boxes.map((box) => box.top)),
+  right: Math.max(...boxes.map((box) => box.right)),
+  bottom: Math.max(...boxes.map((box) => box.bottom)),
+});
+
+/** Whether the areas behind two groups would touch. */
+const touch = (a: Box, b: Box) =>
+  a.left - GAP < b.right + GAP &&
+  a.right + GAP > b.left - GAP &&
+  a.top - GAP < b.bottom + GAP &&
+  a.bottom + GAP > b.top - GAP;
+
+/**
+ * Turns a group into a list, where its notes are. Those keep their places, so there is room for the
+ * list, and the group looks the same as before when it is shown as cards again.
+ */
+function list(group: Group, others: Group[]) {
+  const { bottom, left, right, top } = group;
+  const count = group.cards.length;
+  // A long list goes on in a second column. There is always some space below a group.
+  const columns = Math.ceil(count / Math.floor((bottom - top + 120) / ROW.height));
+  const rows = Math.ceil(count / columns);
+  const middle = (left + right) / 2;
+  const height = rows * ROW.height;
+  const reach = columns * ROW.width;
+  const area = { left: left - reach, top, right: right + reach, bottom: bottom + height };
+  const near = others
+    .filter((other) => other !== group && touch(other, area))
+    .flatMap((other) =>
+      other.listed || !other.cards.length ? [other] : other.cards.map((card) => around(card)),
+    );
+  // Under the title if possible. Another group can be in the way when this one goes around it.
+  const spots = [{ x: middle, y: top }];
+  for (const card of group.cards) spots.push({ x: card.x, y: card.y - CARD.height / 2 });
+  spots.sort((a, b) => Math.hypot(a.x - middle, a.y - top) - Math.hypot(b.x - middle, b.y - top));
+  const panels = [ROW.width, CARD.width].flatMap((width) =>
+    spots.map(({ x, y }) => ({
+      left: x - (columns * width) / 2,
+      top: y,
+      right: x + (columns * width) / 2,
+      bottom: y + height,
+    })),
+  );
+  const panel = panels.find((panel) => !near.some((other) => touch(panel, other))) ?? panels[0];
+  const width = (panel.right - panel.left) / columns;
+  group.cards.forEach((card, index) => {
+    card.x = panel.left + (Math.floor(index / rows) + 0.5) * width;
+    card.y = panel.top + ((index % rows) + 0.5) * ROW.height;
+    Object.assign(card, { width, height: ROW.height, row: true });
+  });
+  Object.assign(group, panel, { listed: true });
+}
+
 export function buildScene(data: CanvasData): Scene {
+  const cards = data.cards.map((card): Placed => ({ ...card, ...CARD, row: false }));
   const groups = new Map<number | null, Group>();
-  for (const card of data.cards) {
-    let group = groups.get(card.group);
-    if (!group) {
+  for (const card of cards) {
+    const group = groups.get(card.group);
+    const box = around(card);
+    if (group) {
+      group.cards.push(card);
+      Object.assign(group, surround([group, box]));
+    } else {
       const title = card.group === null ? "Loose notes" : (data.titles[card.group] ?? "");
-      group = {
-        id: card.group,
-        title,
-        cards: [],
-        left: Infinity,
-        top: Infinity,
-        right: -Infinity,
-        bottom: -Infinity,
-      };
-      groups.set(card.group, group);
+      groups.set(card.group, { id: card.group, title, cards: [card], listed: false, ...box });
     }
-    group.cards.push(card);
-    const { left, top, right, bottom } = around(card);
-    group.left = Math.min(group.left, left);
-    group.right = Math.max(group.right, right);
-    group.top = Math.min(group.top, top);
-    group.bottom = Math.max(group.bottom, bottom);
   }
   for (const { id, x, y } of data.empty) {
-    groups.set(id, { id, title: data.titles[id] ?? "", cards: [], ...around({ x, y }) });
+    groups.set(id, { id, title: data.titles[id] ?? "", cards: [], listed: false, ...around({ x, y }) });
+  }
+  const all = [...groups.values()];
+  for (const id of data.listed) {
+    const group = groups.get(id);
+    if (group?.cards.length) list(group, all);
   }
   return {
-    cards: data.cards,
+    cards,
     // Large groups first, so their titles win when there isn't room for all of them.
-    groups: [...groups.values()].sort((a, b) => b.cards.length - a.cards.length),
+    groups: all.sort((a, b) => b.cards.length - a.cards.length),
   };
 }
 
 /** The camera that shows a set of groups, or every group. */
 export function fit(groups: Group[], width: number, height: number, closest = 1): Camera {
   if (groups.length === 0) return { x: 0, y: 0, scale: 1 };
-  const left = Math.min(...groups.map((group) => group.left));
-  const right = Math.max(...groups.map((group) => group.right));
-  const top = Math.min(...groups.map((group) => group.top));
-  const bottom = Math.max(...groups.map((group) => group.bottom));
+  const { bottom, left, right, top } = surround(groups);
   const scale = Math.min((width - 80) / (right - left), (height - 150) / (bottom - top), closest);
   return {
     x: (left + right) / 2,
@@ -124,10 +179,10 @@ export function fit(groups: Group[], width: number, height: number, closest = 1)
   };
 }
 
-export function cardAt(scene: Scene, x: number, y: number): Card | undefined {
+export function cardAt(scene: Scene, x: number, y: number): Placed | undefined {
   return scene.cards.find(
     (card) =>
-      Math.abs(card.x - x) <= CARD.width / 2 && Math.abs(card.y - y) <= CARD.height / 2,
+      Math.abs(card.x - x) <= card.width / 2 && Math.abs(card.y - y) <= card.height / 2,
   );
 }
 
@@ -154,8 +209,8 @@ export function groupAt(
     group.cards.length === 0 ? within(group) : group.cards.some(
       (card) =>
         !without?.has(card.id) &&
-        Math.abs(card.x - x) <= CARD.width / 2 + GAP &&
-        Math.abs(card.y - y) <= CARD.height / 2 + GAP,
+        Math.abs(card.x - x) <= card.width / 2 + GAP &&
+        Math.abs(card.y - y) <= card.height / 2 + GAP,
     ),
   );
 }
@@ -194,6 +249,21 @@ function wrap(context: CanvasRenderingContext2D, text: string, style: typeof FUL
   return lines;
 }
 
+/** The start of a note on one line. */
+function cut(context: CanvasRenderingContext2D, card: Placed, style: typeof FULL): string[] {
+  context.font = style.font;
+  const width = card.width - 2 * PADDING;
+  const text = card.text.replace(/\s+/g, " ");
+  if (context.measureText(text).width <= width) return [text];
+  let [fits, end] = [0, text.length];
+  while (end - fits > 1) {
+    const middle = Math.floor((fits + end) / 2);
+    if (context.measureText(`${text.slice(0, middle).trimEnd()}…`).width <= width) fits = middle;
+    else end = middle;
+  }
+  return [`${text.slice(0, fits).trimEnd()}…`];
+}
+
 export type View = {
   width: number;
   height: number;
@@ -203,6 +273,8 @@ export type View = {
   current: number | null;
   hovered: number | null;
   selected: Set<number>;
+  /** The group that the open menu is about. */
+  asked: number | null;
   moving: Moving | null;
   /** The box being drawn to select notes, in window pixels. */
   box: Box | null;
@@ -277,10 +349,10 @@ function drawGroups(
       group.cards.filter(
         (card) =>
           !moving?.ids.has(card.id) &&
-          card.x + CARD.width / 2 + GAP > left &&
-          card.x - CARD.width / 2 - GAP < right &&
-          card.y + CARD.height / 2 + GAP > top &&
-          card.y - CARD.height / 2 - GAP < bottom,
+          card.x + card.width / 2 + GAP > left &&
+          card.x - card.width / 2 - GAP < right &&
+          card.y + card.height / 2 + GAP > top &&
+          card.y - card.height / 2 - GAP < bottom,
       ),
     );
   }
@@ -292,7 +364,7 @@ function drawGroups(
       const hue = HUES[group.id % HUES.length];
       context.fillStyle = view.dark ? `hsl(${hue} 22% 17%)` : `hsl(${hue} 42% 92%)`;
       context.beginPath();
-      for (const card of cards) {
+      for (const card of group.listed ? [] : cards) {
         const x = card.x - CARD.width / 2 - GAP;
         const y = card.y - CARD.height / 2 - GAP;
         const w = CARD.width + 2 * GAP;
@@ -300,9 +372,9 @@ function drawGroups(
         if (readable) context.roundRect(x, y, w, h, 32);
         else context.rect(x, y, w, h);
       }
-      if (group.cards.length === 0) {
-        const { left, top } = group;
-        context.roundRect(left - GAP, top - GAP, CARD.width + 2 * GAP, CARD.height + 2 * GAP, 32);
+      if (group.cards.length === 0 || group.listed) {
+        const { bottom, left, right, top } = group;
+        context.roundRect(left - GAP, top - GAP, right - left + 2 * GAP, bottom - top + 2 * GAP, 32);
       }
       context.fill();
     }
@@ -330,7 +402,7 @@ function drawGroups(
         context.stroke();
       }
     }
-    if (moving && moving.target === group) {
+    if (moving?.target === group || (group.id !== null && group.id === view.asked)) {
       context.strokeStyle = theme.accent;
       context.lineWidth = 2 / scale;
       context.beginPath();
@@ -345,16 +417,40 @@ function drawGroups(
     }
     const tinted = !readable && group.id !== null;
     const hue = HUES[(group.id ?? 0) % HUES.length];
+    if (group.listed && readable) {
+      // One sheet for all notes, with thin lines between them.
+      const { bottom, left, right, top } = group;
+      context.beginPath();
+      context.roundRect(left, top, right - left, bottom - top, 12);
+      context.fillStyle = theme.card;
+      context.fill();
+      for (const { height, width, x, y } of group.cards) {
+        if (y + height < bottom) {
+          context.moveTo(x - width / 2, y + height / 2);
+          context.lineTo(x + width / 2, y + height / 2);
+        }
+        if (y - height < top && x + width < right) {
+          context.moveTo(x + width / 2, top);
+          context.lineTo(x + width / 2, bottom);
+        }
+      }
+      context.strokeStyle = theme.edge;
+      context.lineWidth = 1 / scale;
+      context.stroke();
+      continue;
+    }
     for (const done of [false, true]) {
       const alike = cards.filter((card) => card.done === done);
       if (alike.length === 0) continue;
       context.globalAlpha = done ? FADED : 1;
       context.beginPath();
       for (const card of alike) {
-        const x = card.x - CARD.width / 2;
-        const y = card.y - CARD.height / 2;
-        if (readable) context.roundRect(x, y, CARD.width, CARD.height, 12);
-        else context.rect(x, y, CARD.width, CARD.height);
+        const x = card.x - card.width / 2;
+        const y = card.y - card.height / 2;
+        if (readable) context.roundRect(x, y, card.width, card.height, 12);
+        // Bars with some space between them, or a list would look like one large note.
+        else if (card.row) context.rect(x, y + 5, card.width, card.height - 10);
+        else context.rect(x, y, card.width, card.height);
       }
       context.fillStyle = tinted
         ? view.dark ? `hsl(${hue} 26% 36%)` : `hsl(${hue} 38% 76%)`
@@ -370,11 +466,11 @@ function drawGroups(
         // Too small for text, so one line goes through the whole note.
         context.beginPath();
         for (const card of alike) {
-          context.moveTo(card.x - CARD.width * 0.36, card.y);
-          context.lineTo(card.x + CARD.width * 0.36, card.y);
+          context.moveTo(card.x - card.width * 0.36, card.y);
+          context.lineTo(card.x + card.width * 0.36, card.y);
         }
         context.strokeStyle = theme.quiet;
-        context.lineWidth = 12;
+        context.lineWidth = group.listed ? 6 : 12;
         context.stroke();
       }
     }
@@ -382,11 +478,12 @@ function drawGroups(
 
   context.textBaseline = "alphabetic";
   context.textAlign = "left";
+  const corner = ({ height, width, x, y }: Placed) => [x - width / 2, y - height / 2] as const;
   const outline = (card: Placed, color: string, width: number) => {
     context.strokeStyle = color;
     context.lineWidth = width / scale;
     context.beginPath();
-    context.roundRect(card.x - CARD.width / 2, card.y - CARD.height / 2, CARD.width, CARD.height, 12);
+    context.roundRect(...corner(card), card.width, card.height, card.row ? 6 : 12);
     context.stroke();
   };
   const details = (card: Placed) => {
@@ -395,15 +492,19 @@ function drawGroups(
     if (!readable) return;
     const full = scale >= FULL_TEXT;
     const style = full ? FULL : LARGE;
-    const lines = full
-      ? (card.full ??= wrap(context, card.text, FULL))
-      : (card.large ??= wrap(context, card.text.split("\n", 1)[0], LARGE));
+    const lines = card.row
+      ? (card[full ? "full" : "large"] ??= cut(context, card, style))
+      : full
+        ? (card.full ??= wrap(context, card.text, FULL))
+        : (card.large ??= wrap(context, card.text.split("\n", 1)[0], LARGE));
     context.font = style.font;
     context.fillStyle = theme.ink;
     if (card.done) context.globalAlpha = FADED;
     lines.forEach((line, index) => {
-      const x = card.x - CARD.width / 2 + PADDING;
-      const y = card.y - CARD.height / 2 + PADDING + style.line * (index + 0.75);
+      const x = card.x - card.width / 2 + PADDING;
+      const y = card.row
+        ? card.y + style.line * 0.25
+        : card.y - card.height / 2 + PADDING + style.line * (index + 0.75);
       context.fillText(line, x, y);
       if (!card.done) return;
       const through = y - style.line * 0.22;
@@ -480,7 +581,7 @@ function drawGroups(
       context.shadowColor = "rgb(0 0 0 / 0.25)";
       context.shadowBlur = 16 * ratio;
       context.beginPath();
-      context.roundRect(card.x - CARD.width / 2, card.y - CARD.height / 2, CARD.width, CARD.height, 12);
+      context.roundRect(...corner(card), card.width, card.height, card.row ? 6 : 12);
       context.fill();
       context.shadowColor = "transparent";
       details(card);

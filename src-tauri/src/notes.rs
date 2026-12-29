@@ -1,7 +1,9 @@
 use crate::arrange::{self, Arrangement, Item, Named, Place};
+use crate::export::{Contents, Written};
 use crate::meaning::{self, Meaning};
 use crate::links::{self, Outcome, Page, Pages};
 use crate::{model_files, phrases};
+use chrono::{DateTime, Local, Utc};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -192,6 +194,15 @@ pub fn initialize(connection: &Connection) -> rusqlite::Result<()> {
              COMMIT;",
         )?;
     }
+    if version < 10 {
+        connection.execute_batch(
+            "BEGIN;
+             -- Someone wants to see the group's notes as a list.
+             ALTER TABLE groups ADD COLUMN listed INTEGER NOT NULL DEFAULT 0;
+             PRAGMA user_version = 10;
+             COMMIT;",
+        )?;
+    }
     Ok(())
 }
 
@@ -247,12 +258,37 @@ pub fn delete(connection: &Connection, id: i64) -> rusqlite::Result<()> {
 /// cleared out at the next start like all deleted notes.
 pub fn delete_many(connection: &Connection, notes: &[i64]) -> rusqlite::Result<()> {
     let change = connection.unchecked_transaction()?;
-    for note in notes {
-        delete(&change, *note)?;
-        // Nothing brings the note back, so its place is free.
-        change.execute("DELETE FROM places WHERE note_id = ?1", [note])?;
-    }
+    clear_away(&change, notes)?;
     change.commit()
+}
+
+fn clear_away(connection: &Connection, notes: &[i64]) -> rusqlite::Result<()> {
+    for note in notes {
+        delete(connection, *note)?;
+        // Nothing brings the note back, so its place is free.
+        connection.execute("DELETE FROM places WHERE note_id = ?1", [note])?;
+    }
+    Ok(())
+}
+
+/// Deletes a group with the notes that someone was told about, for good. A note that joined it
+/// after that was not agreed to, so it stays, and the group with it.
+pub fn delete_group(connection: &Connection, group: i64, notes: &[i64]) -> rusqlite::Result<()> {
+    let change = connection.unchecked_transaction()?;
+    clear_away(&change, notes)?;
+    change.execute(
+        "DELETE FROM groups WHERE id = ?1 AND id NOT IN
+             (SELECT p.group_id FROM places p JOIN notes n ON n.id = p.note_id
+              WHERE p.group_id IS NOT NULL AND n.deleted_at IS NULL)",
+        [group],
+    )?;
+    change.commit()
+}
+
+/// Shows a group as a list, or as cards again. Its notes keep their places for when that happens.
+pub fn list_group(connection: &Connection, group: i64, listed: bool) -> rusqlite::Result<()> {
+    connection.execute("UPDATE groups SET listed = ?2 WHERE id = ?1", params![group, listed])?;
+    Ok(())
 }
 
 /// Marks notes as done, or as not done. That is not a change to what they say.
@@ -602,7 +638,8 @@ pub fn to_arrange(
         .prepare(
             "SELECT n.id, n.content, n.modified_at, p.seen_at, p.group_id, p.x, p.y,
                  m.seen_at IS n.modified_at, CASE WHEN ?1 THEN m.meaning END,
-                 ifnull(p.by_hand, 0), ifnull(g.by_hand, 0), ifnull(g.moved, 0)
+                 ifnull(p.by_hand, 0), ifnull(g.by_hand, 0),
+                 ifnull(g.moved OR g.listed, 0)
              FROM notes n
              LEFT JOIN places p ON p.note_id = n.id
              LEFT JOIN meanings m ON m.note_id = n.id
@@ -615,9 +652,9 @@ pub fn to_arrange(
             let seen_at: Option<String> = row.get(3)?;
             let known = !by_meaning || row.get(7)?;
             let changed = known && seen_at.as_ref().is_some_and(|seen_at| *seen_at != modified_at);
-            let (by_hand, in_named_group, moved) = (row.get(9)?, row.get(10)?, row.get(11)?);
+            let (by_hand, in_named_group, chosen) = (row.get(9)?, row.get(10)?, row.get(11)?);
             let place = match seen_at {
-                Some(_) if !afresh || by_hand || in_named_group || moved => Some(Place {
+                Some(_) if !afresh || by_hand || in_named_group || chosen => Some(Place {
                     group: row.get(4)?,
                     x: row.get(5)?,
                     y: row.get(6)?,
@@ -879,6 +916,8 @@ pub struct Canvas {
     pub titles: HashMap<i64, String>,
     /// Groups that have a title and no notes.
     pub empty: Vec<Empty>,
+    /// Groups that are shown as a list.
+    pub listed: Vec<i64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -925,7 +964,32 @@ pub fn canvas(connection: &Connection) -> rusqlite::Result<Canvas> {
         )?
         .query_map([], |row| Ok(Empty { id: row.get(0)?, x: row.get(1)?, y: row.get(2)? }))?
         .collect::<rusqlite::Result<_>>()?;
-    Ok(Canvas { cards, titles, empty })
+    let listed = connection
+        .prepare("SELECT id FROM groups WHERE listed ORDER BY id")?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(Canvas { cards, titles, empty, listed })
+}
+
+/// Everything in a group, oldest note first, to take out of the app.
+pub fn contents(connection: &Connection, group: i64) -> rusqlite::Result<Contents> {
+    let title =
+        connection.query_row("SELECT title FROM groups WHERE id = ?1", [group], |row| row.get(0))?;
+    let notes = connection
+        .prepare(
+            "SELECT n.content, n.created_at, n.done FROM notes n JOIN places p ON p.note_id = n.id
+             WHERE p.group_id = ?1 AND n.deleted_at IS NULL ORDER BY n.id",
+        )?
+        .query_map([group], |row| {
+            let written: DateTime<Utc> = row.get(1)?;
+            Ok(Written {
+                text: row.get(0)?,
+                date: written.with_timezone(&Local).date_naive(),
+                done: row.get(2)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(Contents { title, notes })
 }
 
 pub fn setting(connection: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
@@ -1141,6 +1205,7 @@ mod tests {
              ALTER TABLE groups DROP COLUMN meaning;
              ALTER TABLE groups DROP COLUMN read_title;
              ALTER TABLE groups DROP COLUMN moved;
+             ALTER TABLE groups DROP COLUMN listed;
              ALTER TABLE notes DROP COLUMN done;
              PRAGMA user_version = 6;",
         )?;
@@ -1208,7 +1273,7 @@ mod tests {
 
         add_group(&connection, " Animals  I know ", (2640.0, 0.0))?;
         arrange(&connection, Reason::ByHand)?;
-        let Canvas { cards, titles, empty } = canvas(&connection)?;
+        let Canvas { cards, titles, empty, .. } = canvas(&connection)?;
         let group = empty[0].id;
         assert_eq!((empty[0].x, empty[0].y), (2640.0, 0.0));
         assert_eq!(titles[&group], "Animals I know");
@@ -1262,7 +1327,7 @@ mod tests {
         // When its last note leaves, the title is still there.
         move_notes(&connection, &[2], Target::New, (lisbon.x, lisbon.y))?;
         arrange(&connection, Reason::ByHand)?;
-        let Canvas { cards, titles, empty } = canvas(&connection)?;
+        let Canvas { cards, titles, empty, .. } = canvas(&connection)?;
         assert_eq!((empty[0].id, empty[0].x, empty[0].y), (lisbon.id, lisbon.x, lisbon.y));
         assert_ne!((cards[1].x, cards[1].y), (lisbon.x, lisbon.y));
         assert_eq!(titles[&lisbon.id], "Lisbon");
@@ -1290,7 +1355,8 @@ mod tests {
         rename_group(&connection, 1, "Outside")?;
         let before = canvas(&connection)?;
         connection.execute_batch(
-            "ALTER TABLE groups DROP COLUMN moved;
+            "ALTER TABLE groups DROP COLUMN listed;
+             ALTER TABLE groups DROP COLUMN moved;
              ALTER TABLE notes DROP COLUMN done;
              PRAGMA user_version = 8;",
         )?;
@@ -1374,10 +1440,146 @@ mod tests {
         arrange(&connection, Reason::ByHand)?;
         delete_many(&connection, &[1, 2, 3, 4, 5, 6])?;
         arrange(&connection, Reason::ByHand)?;
-        let Canvas { cards, titles, empty } = canvas(&connection)?;
+        let Canvas { cards, titles, empty, .. } = canvas(&connection)?;
         assert!(cards.is_empty());
         assert_eq!(titles, HashMap::from([(lisbon, "Trip".to_string())]));
         assert_eq!((empty[0].x, empty[0].y), (before.cards[3].x, before.cards[3].y));
+        Ok(())
+    }
+
+    /// Two groups of three and a loose note.
+    fn two_groups() -> rusqlite::Result<(Connection, i64, i64)> {
+        let connection = notebook(&[
+            "Garden fence", "Garden plants", "Garden hedge", "Lisbon hotel", "Lisbon flights",
+            "Lisbon tram", "Dentist",
+        ])?;
+        arrange(&connection, Reason::Changes)?;
+        let cards = canvas(&connection)?.cards;
+        let (garden, lisbon) = (cards[0].group.unwrap(), cards[3].group.unwrap());
+        assert_ne!(garden, lisbon);
+        Ok((connection, garden, lisbon))
+    }
+
+    #[test]
+    fn a_deleted_group_takes_its_notes_and_nothing_else() -> TestResult {
+        let (connection, garden, lisbon) = two_groups()?;
+        // A name of someone's own doesn't keep it.
+        rename_group(&connection, garden, "Outside")?;
+        let before = canvas(&connection)?;
+        delete_group(&connection, garden, &[1, 2, 3])?;
+        arrange(&connection, Reason::ByHand)?;
+        let after = canvas(&connection)?;
+        assert_eq!(spots(&after), spots(&before)[3..]);
+        assert_eq!(after.titles.keys().collect::<Vec<_>>(), [&lisbon]);
+        assert!(after.empty.is_empty());
+        assert!(matches(&connection, "garden")?.is_empty());
+        assert!(read(&connection, 1)?.is_none());
+
+        // The next start clears the notes out, and no part of the group comes back.
+        purge_deleted(&connection)?;
+        let left = "SELECT count(*) FROM notes";
+        assert_eq!(connection.query_row(left, [], |row| row.get::<_, i64>(0))?, 4);
+        save(&connection, None, "Garden bench")?;
+        arrange(&connection, Reason::Changes)?;
+        let cards = canvas(&connection)?.cards;
+        assert_eq!(cards.last().map(|card| card.group), Some(None));
+        Ok(())
+    }
+
+    #[test]
+    fn a_note_that_joined_after_the_warning_stays() -> TestResult {
+        let (connection, garden, _) = two_groups()?;
+        rename_group(&connection, garden, "Outside")?;
+        move_notes(&connection, &[7], Target::Group(garden), (0.0, 0.0))?;
+        delete_group(&connection, garden, &[1, 2, 3])?;
+        arrange(&connection, Reason::ByHand)?;
+        let after = canvas(&connection)?;
+        assert_eq!(after.titles[&garden], "Outside");
+        let kept: Vec<_> = after.cards.iter().filter(|card| card.group == Some(garden)).collect();
+        assert_eq!(kept.iter().map(|card| card.id).collect::<Vec<_>>(), [7]);
+        Ok(())
+    }
+
+    #[test]
+    fn deletes_a_group_without_notes() -> TestResult {
+        let connection = notebook(&["Dentist"])?;
+        arrange(&connection, Reason::Changes)?;
+        add_group(&connection, "Ideas", (2640.0, 0.0))?;
+        let group = canvas(&connection)?.empty[0].id;
+        delete_group(&connection, group, &[])?;
+        arrange(&connection, Reason::ByHand)?;
+        let after = canvas(&connection)?;
+        assert!(after.empty.is_empty() && after.titles.is_empty());
+        assert_eq!(after.cards.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_list_is_remembered_and_moves_nothing() -> TestResult {
+        let (connection, garden, lisbon) = two_groups()?;
+        let before = canvas(&connection)?;
+        assert!(before.listed.is_empty());
+        list_group(&connection, garden, true)?;
+        assert_eq!(canvas(&connection)?.listed, [garden]);
+        assert_eq!(spots(&canvas(&connection)?), spots(&before));
+        assert!(to_arrange(&connection, Reason::Changes)?.is_none());
+
+        // It stays a list with other notes, another name and another place.
+        save(&connection, None, "Garden bench")?;
+        arrange(&connection, Reason::Changes)?;
+        rename_group(&connection, garden, "Outside")?;
+        move_group(&connection, Some(garden), (0.0, 3680.0))?;
+        arrange(&connection, Reason::ByHand)?;
+        initialize(&connection)?;
+        let after = canvas(&connection)?;
+        assert_eq!(after.listed, [garden]);
+        assert_eq!(after.cards.last().map(|card| card.group), Some(Some(garden)));
+
+        list_group(&connection, lisbon, true)?;
+        list_group(&connection, garden, false)?;
+        assert_eq!(canvas(&connection)?.listed, [lisbon]);
+        // It goes away with the group, so that a new one never starts as a list.
+        delete_group(&connection, lisbon, &[4, 5, 6])?;
+        arrange(&connection, Reason::ByHand)?;
+        assert!(canvas(&connection)?.listed.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_list_stays_one_when_notes_are_first_grouped_by_meaning() -> TestResult {
+        let (connection, garden, _) = two_groups()?;
+        list_group(&connection, garden, true)?;
+        let before = canvas(&connection)?;
+        read_all(&connection)?;
+        arrange(&connection, Reason::Afresh)?;
+        let after = canvas(&connection)?;
+        assert_eq!(after.listed, [garden]);
+        assert_eq!(spots(&after)[..3], spots(&before)[..3]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_group_comes_out_whole_and_in_order() -> TestResult {
+        let (connection, garden, _) = two_groups()?;
+        // More than its card shows, with the address of a link instead of its title.
+        let long = format!("Garden plants\nhttps://example.com/{}\nend", "a".repeat(3000));
+        save(&connection, Some(2), &long)?;
+        mark(&connection, &[3], true)?;
+        connection.execute(
+            "UPDATE notes SET created_at = '2026-06-' || (10 + id) || 'T12:00:00.000Z'",
+            [],
+        )?;
+        rename_group(&connection, garden, "Outside")?;
+        let found = contents(&connection, garden)?;
+        assert_eq!(found.title, "Outside");
+        let texts: Vec<&str> = found.notes.iter().map(|note| note.text.as_str()).collect();
+        assert_eq!(texts, ["Garden fence", &long, "Garden hedge"]);
+        assert_eq!(found.notes.iter().map(|note| note.done).collect::<Vec<_>>(), [false, false, true]);
+        assert_eq!(found.notes[0].date.to_string(), "2026-06-11");
+
+        delete(&connection, 1)?;
+        assert_eq!(contents(&connection, garden)?.notes.len(), 2);
+        assert!(contents(&connection, 999).is_err());
         Ok(())
     }
 

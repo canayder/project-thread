@@ -40,16 +40,11 @@ test.describe("the menu of a note", () => {
     expect(box.y + box.height).toBeLessThanOrEqual(520);
   });
 
-  for (const [name, spot] of [
-    ["an empty space", BLANK],
-    ["the space between two notes", { x: 132, y: 0 }],
-  ] as const) {
-    test(`does not open on ${name}`, async ({ app }) => {
-      await app.openCanvas(name === "an empty space" ? NOTES : NEAR);
-      await app.rightClick(await app.at(spot));
-      await expect(app.menu).toHaveCount(0);
-    });
-  }
+  test("does not open on an empty space", async ({ app }) => {
+    await app.openCanvas();
+    await app.rightClick(await app.at(BLANK));
+    await expect(app.menu).toHaveCount(0);
+  });
 
   test("opens on notes that are too small to drag, and shows which one", async ({ app }) => {
     const farther = { ...FAR.cards[6], y: 4600 };
@@ -61,13 +56,6 @@ test.describe("the menu of a note", () => {
     expect(await app.calls("mark_notes")).toEqual([{ ids: [5], done: true }]);
     await app.drag(await app.card(5), await app.card(1));
     expect(await app.calls("move_notes")).toEqual([]);
-  });
-
-  test("does not open on a title", async ({ app }) => {
-    await app.openCanvas();
-    await app.rightClick(await app.title(1));
-    await expect(app.menu).toHaveCount(0);
-    await expect(app.titleBox).toHaveCount(0);
   });
 
   test("the browser's own menu never opens", async ({ app, page }) => {

@@ -10,7 +10,9 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
+import zipfile
 from pathlib import Path
 
 import psutil
@@ -27,7 +29,7 @@ user32.IsWindowVisible.argtypes = [ctypes.c_void_p]
 CTRL, SHIFT, ESCAPE, SPACE, MINUS, M, N, P, ENTER = (
     0x11, 0x10, 0x1B, 0x20, 0xBD, 0x4D, 0x4E, 0x50, 0x0D
 )
-ZERO, TAB, DOWN = 0x30, 0x09, 0x28
+ZERO, TAB, UP, DOWN, ALT, S = 0x30, 0x09, 0x26, 0x28, 0x12, 0x53
 TITLE = "Notecluster"
 READ_PAGES = "SELECT count(*) FROM links WHERE title LIKE '%Tulip%'"
 # The app was called Project Thread at first, and keeps its notes in the folder of that name.
@@ -390,6 +392,142 @@ def done_deleted_and_moved():
     screenshot("canvas after moving a group")
 
 
+def title_of(group):
+    """Where the title of a group is on screen, while the canvas shows everything."""
+    places, on_screen = spread()
+    members = [(x, y) for other, x, y in places.values() if other == group]
+    middle = (min(x for x, _ in members) + max(x for x, _ in members)) / 2
+    x, y = on_screen(middle, min(y for _, y in members) - 80 - 24)
+    return x, y - 14
+
+
+def cluster(title):
+    """The id of a group, and its title and notes in the order they are exported."""
+    group = number(f"SELECT id FROM groups WHERE title = '{title}'")
+    connection = sqlite3.connect(DATABASE)
+    texts = [text for text, in connection.execute(
+        "SELECT n.content FROM notes n JOIN places p ON p.note_id = n.id"
+        f" WHERE p.group_id = {group} AND n.deleted_at IS NULL ORDER BY n.id"
+    )]
+    connection.close()
+    return group, [title, *texts]
+
+
+def export(title, name, picture, as_text=False):
+    """Exports a group through the dialog that Windows shows, or closes that without a name."""
+    right_click(title)
+    press(DOWN)
+    press(DOWN)
+    press(ENTER)
+    dialog = lambda: user32.FindWindowW("#32770", "Export notes")
+    wait("dialog for exporting opens", lambda: bool(dialog()))
+    time.sleep(2)
+    screenshot(picture)
+    if name is None:
+        press(ESCAPE)
+        wait("dialog for exporting closes", lambda: not dialog())
+        time.sleep(0.5)
+        return
+    write(name)
+    time.sleep(0.5)
+    if as_text:
+        # The kind of file comes after its name, and starts at Word.
+        press(TAB)
+        time.sleep(0.3)
+        # Its first letter picks "Text file". Enter does nothing there, but Alt+S is the Save button.
+        write("t")
+        time.sleep(0.5)
+        screenshot(f"{picture} chosen")
+        press(ALT, S)
+    else:
+        press(ENTER)
+    wait("dialog for exporting closes", lambda: not dialog())
+    time.sleep(0.5)
+    screenshot(f"{picture} done")
+
+
+def whole_cluster():
+    """Copies, exports, lists and deletes a group with its menu."""
+    group, texts = cluster("my planets")
+    title = title_of(group)
+    right_click(title)
+    screenshot("menu of a cluster")
+    press(DOWN)
+    press(ENTER)
+
+    time.sleep(1)
+    screenshot("notes copied")
+
+    def check(what, text, texts=texts):
+        at = 0
+        for part in texts:
+            found = text.find(part, at)
+            if found < 0:
+                screenshot("failure")
+                sys.exit(f"FAILED: {what} lacks {part!r}, or not in this order: {text!r}")
+            at = found + len(part)
+        print(f"{what}: title and {len(texts) - 1} notes in order", flush=True)
+
+    # Not read with a window of its own, which would take the keyboard from the app.
+    command = ["powershell", "-NoProfile", "-Command", "Get-Clipboard -Raw"]
+    check("clipboard", subprocess.run(command, capture_output=True, text=True).stdout)
+
+    folder = Path(tempfile.mkdtemp())
+
+    def saved(name):
+        time.sleep(1)
+        found = [file.name for file in folder.iterdir()]
+        if name not in found:
+            screenshot("failure")
+            sys.exit(f"FAILED: {name} was not saved, but {found}")
+        return folder / name
+
+    export(title, None, "export")
+    if not visible():
+        sys.exit("FAILED: closing the dialog hid the window")
+    export(title, str(folder / "typed.txt"), "export with a typed ending")
+    check("text file", saved("typed.txt").read_text(encoding="utf-8-sig"))
+    # Without an ending, it becomes a Word document.
+    export(title, str(folder / "planets"), "export as a document")
+    document = zipfile.ZipFile(saved("planets.docx")).read("word/document.xml")
+    check("Word document", document.decode("utf-8"))
+
+    listed = f"SELECT count(*) FROM groups WHERE id = {group} AND listed"
+    before = spread()[0]
+    right_click(title)
+    press(ENTER)
+    wait("cluster shown as a list", lambda: number(listed) == 1)
+    time.sleep(1)
+    screenshot("cluster as a list")
+    # The list is under the same title.
+    right_click(title)
+    screenshot("menu of a list")
+    press(ENTER)
+    wait("cluster shown as cards again", lambda: number(listed) == 0)
+    if spread()[0] != before:
+        sys.exit("FAILED: the list moved notes")
+
+    count = "SELECT count(*) FROM notes WHERE deleted_at IS NULL"
+    before = number(count)
+    for keys, left in ([ENTER], before), ([TAB, ENTER], before - len(texts) + 1):
+        right_click(title)
+        press(UP)
+        press(ENTER)
+        time.sleep(0.5)
+        screenshot("warning before deleting a cluster")
+        for key in keys:
+            press(key)
+        wait(f"{left} notes left of {before}", lambda: number(count) == left)
+        time.sleep(1)
+    if number(f"SELECT count(*) FROM groups WHERE id = {group}"):
+        sys.exit("FAILED: the deleted cluster is still there")
+    screenshot("canvas without the cluster")
+
+    other, texts = cluster("travel")
+    export(title_of(other), str(folder / "chosen"), "export as text", as_text=True)
+    check("chosen text file", saved("chosen.txt").read_text(encoding="utf-8-sig"), texts)
+
+
 def pin_and_transparency():
     """Checks the pin over another window, and that the window shows through the page."""
     behind = subprocess.Popen(
@@ -593,6 +731,7 @@ def main():
     screenshot("canvas with a link")
     groups_by_hand()
     done_deleted_and_moved()
+    whole_cluster()
     press(ESCAPE)
     time.sleep(0.5)
     press(ESCAPE)
