@@ -174,7 +174,7 @@ test.describe("marking a note as done", () => {
   }
 
   test("looks faded, with a line through each line of text", async ({ app }) => {
-    const text = "first\nsecond";
+    const text = "the first line\nthe second line";
     const side = (done: boolean, x: number) => ({ id: x + 1, text, group: null, x, y: 0, done });
     await app.openCanvas({ cards: [side(false, 0), side(true, 528)] });
     const looks = await app.canvas.evaluate((canvas: HTMLCanvasElement) => {
@@ -189,10 +189,11 @@ test.describe("marking a note as done", () => {
           let longest = 0;
           for (let x = left; x < left + width / 2; x += 1) {
             darkest = Math.max(darkest, dark(x, y));
-            run = dark(x, y) > 80 ? run + 1 : 0;
+            // The line may fall between two rows of pixels, which makes both of them paler.
+            run = dark(x, y) > 45 ? run + 1 : 0;
             longest = Math.max(longest, run);
           }
-          if (longest > 20) lines += 1;
+          if (longest > 40) lines += 1;
         }
         return { darkest, lines };
       });
