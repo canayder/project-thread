@@ -73,4 +73,5 @@ The first time, it offers a download of about 790 MB. After that, speech is turn
 - **Deleting on the canvas is for good.** The app asks first. Clearing all the text of a note deletes it too.
 - **Grouping gets better after the first few minutes.** Notecluster first downloads a language model of about 200 MB. Until then, it groups notes by the words they share.
 - **Links are opened once,** in the background, to see what they are about. The site sees an ordinary visit, without your sign-ins and without anything from your notes. Pages that need signing in can't be read.
-- **There is no backup.** Your notes are only on this computer. Export a group to keep a copy elsewhere.
+- **There is no backup.** Your notes are only on this computer. Export a group to keep a copy elsewhere. Removing the Microsoft Store version of the app deletes its notes.
+- **The Store version and the installer version keep separate notes.** When you first open the Store version, it copies the notes of the other one. After that, a note written in one doesn't appear in the other.

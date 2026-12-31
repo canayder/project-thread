@@ -8,7 +8,7 @@
 
 A notes app for Windows, in English and Turkish
 
-[**Download**](https://github.com/canayder/project-thread/releases/latest) &nbsp;·&nbsp; [**User guide**](docs/user-guide.md) &nbsp;·&nbsp; [**Build it yourself**](docs/development.md)
+[**Get it from the Microsoft Store**](https://apps.microsoft.com/detail/9N8TSJ2PD5T2) &nbsp;·&nbsp; [**User guide**](docs/user-guide.md) &nbsp;·&nbsp; [**Build it yourself**](docs/development.md)
 
 <img src="docs/pictures/demo.gif" alt="Someone writes &quot;maybe spend the holidays in Lisbon&quot;. Three earlier notes about Lisbon appear under the page. Zooming out shows the note in the Lisbon group, and then all notes in groups such as Garden, Guitar and Recipes." width="860">
 
@@ -44,11 +44,12 @@ The app goes online for two things: to download the models that do this work, an
 
 ## Get started
 
-1. Download the file that ends in **`setup.exe`** from the [latest release](https://github.com/canayder/project-thread/releases/latest) and open it.
-2. If Windows warns about an unknown publisher, choose **More info**, then **Run anyway**. The installer isn't signed yet.
-3. Open Notecluster once from the Start menu. From then on it waits next to the clock, and `Ctrl+Shift+Space` opens a page.
+1. Install Notecluster from the [Microsoft Store](https://apps.microsoft.com/detail/9N8TSJ2PD5T2). It's free.
+2. Open it once from the Start menu. From then on it waits next to the clock, and `Ctrl+Shift+Space` opens a page.
 
 The [user guide](docs/user-guide.md) covers the rest in a few minutes.
+
+You can also install it without the Store, with the file that ends in `setup.exe` in the [latest release](https://github.com/canayder/project-thread/releases/latest). Windows warns about an unknown publisher, because that file isn't signed. Choose **More info**, then **Run anyway**.
 
 ---
 
