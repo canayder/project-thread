@@ -692,6 +692,8 @@ export default function App() {
         }}
         placeholder={welcome ? words.welcome : undefined}
         ref={editor}
+        // Behind the canvas, Tab must not get here, where typing would go unseen.
+        tabIndex={canvas ? -1 : undefined}
         value={text}
       />
 

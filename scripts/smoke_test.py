@@ -504,6 +504,8 @@ def whole_cluster():
     screenshot("menu of a list")
     press(ENTER)
     wait("cluster shown as cards again", lambda: number(listed) == 0)
+    # The page hears of it a moment later, and only then is there a new place for everything.
+    time.sleep(0.5)
     if spread()[0] != before:
         sys.exit("FAILED: the list moved notes")
 

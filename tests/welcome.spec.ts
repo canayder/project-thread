@@ -67,6 +67,18 @@ test.describe("the way to the canvas", () => {
   });
 });
 
+test("Tab on the canvas never reaches the note behind it", async ({ app, page }) => {
+  await app.open({ ...NOTES, start: { note: 6 } });
+  await expect(app.editor).toHaveValue("dentist");
+  await page.keyboard.press("Control+-");
+  await expect(app.canvas).toBeFocused();
+  for (const key of ["Tab", "Enter", "x", "Tab", "Enter"]) await page.keyboard.press(key);
+  await page.waitForTimeout(400);
+  expect(await app.calls("save_note")).toEqual([]);
+  await back(app).click();
+  await expect(app.editor).toHaveValue("dentist");
+});
+
 test.describe("the canvas opens", () => {
   const openNote = async (app: App, id: number) => {
     await app.open({ ...APART, start: { note: id } });
@@ -98,16 +110,21 @@ test.describe("the canvas opens", () => {
 
   test("and follows notes that are arranged meanwhile, until the view is moved", async ({ app, page }) => {
     await openNote(app, 1);
-    const shift = (by: number) =>
-      page.evaluate((by) => {
-        window.app.cards.filter((card) => card.group === 1).forEach((card) => (card.y += by));
+    let asked = 1;
+    const shift = async () => {
+      await page.evaluate(() => {
+        window.app.cards.filter((card) => card.group === 1).forEach((card) => (card.y -= 9200));
         window.app.emit("arranged", null);
-      }, by);
-    await shift(-9200);
-    await expect.poll(() => app.drawn()).toContain("hello mars");
+      });
+      asked += 1;
+      await expect.poll(() => app.calls("canvas")).toHaveLength(asked);
+      await app.settle();
+      return app.drawn();
+    };
+    expect(await shift()).toContain("hello mars");
     await app.drag({ x: 40, y: 480 }, { x: 60, y: 480 });
-    await shift(-9200);
-    await expect.poll(() => app.drawn()).not.toContain("hello mars");
+    // Nothing else pulls the view along either, such as the loose notes.
+    expect(await shift()).toEqual([]);
   });
 });
 

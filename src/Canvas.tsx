@@ -357,8 +357,10 @@ export default function Canvas({
     const { clientWidth: width, clientHeight: height } = canvas;
     const card = scene.cards.find((other) => other.id === current);
     if (opened.current) {
-      const group = scene.groups.find((other) => other.id === turned.current);
+      const { current: id } = turned;
       turned.current = null;
+      // The loose notes have no id either, and are never turned into a list.
+      const group = id === null ? undefined : scene.groups.find((other) => other.id === id);
       if (group) {
         // A list is elsewhere than its cards were, so its start may have gone out of sight.
         const { x, y, scale } = camera.current;
