@@ -2,7 +2,7 @@ use crate::arrange::{self, Arrangement, Item, Named, Place};
 use crate::export::{Contents, Written};
 use crate::meaning::{self, Meaning};
 use crate::links::{self, Outcome, Page, Pages};
-use crate::{model_files, phrases};
+use crate::{examples, model_files, phrases};
 use chrono::{DateTime, Local, Utc};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
@@ -203,6 +203,16 @@ pub fn initialize(connection: &Connection) -> rusqlite::Result<()> {
              COMMIT;",
         )?;
     }
+    if version < 11 {
+        connection.execute_batch(
+            "BEGIN;
+             -- Came with the app, and nobody has changed it.
+             ALTER TABLE notes ADD COLUMN example INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE groups ADD COLUMN example INTEGER NOT NULL DEFAULT 0;
+             PRAGMA user_version = 11;
+             COMMIT;",
+        )?;
+    }
     Ok(())
 }
 
@@ -233,7 +243,8 @@ pub fn save(
         Some(id) => {
             let changed = connection.execute(
                 &format!(
-                    "UPDATE notes SET content = ?1, modified_at = {NOW}, deleted_at = NULL
+                    "UPDATE notes SET content = ?1, modified_at = {NOW}, deleted_at = NULL,
+                         example = 0
                      WHERE id = ?2"
                 ),
                 params![content, id],
@@ -262,7 +273,7 @@ pub fn delete_many(connection: &Connection, notes: &[i64]) -> rusqlite::Result<(
     change.commit()
 }
 
-fn clear_away(connection: &Connection, notes: &[i64]) -> rusqlite::Result<()> {
+pub fn clear_away(connection: &Connection, notes: &[i64]) -> rusqlite::Result<()> {
     for note in notes {
         delete(connection, *note)?;
         // Nothing brings the note back, so its place is free.
@@ -319,7 +330,7 @@ pub fn read(connection: &Connection, id: i64) -> rusqlite::Result<Option<Note>> 
 pub fn older(connection: &Connection, id: Option<i64>) -> rusqlite::Result<Option<Note>> {
     connection
         .query_row(
-            "SELECT id, content FROM notes WHERE id < ?1 AND deleted_at IS NULL
+            "SELECT id, content FROM notes WHERE id < ?1 AND deleted_at IS NULL AND NOT example
              ORDER BY id DESC LIMIT 1",
             [id.unwrap_or(i64::MAX)],
             note,
@@ -330,7 +341,7 @@ pub fn older(connection: &Connection, id: Option<i64>) -> rusqlite::Result<Optio
 pub fn newer(connection: &Connection, id: i64) -> rusqlite::Result<Option<Note>> {
     connection
         .query_row(
-            "SELECT id, content FROM notes WHERE id > ?1 AND deleted_at IS NULL
+            "SELECT id, content FROM notes WHERE id > ?1 AND deleted_at IS NULL AND NOT example
              ORDER BY id LIMIT 1",
             [id],
             note,
@@ -374,7 +385,7 @@ pub fn matching(
         .prepare_cached(
             "SELECT n.id FROM notes_fts
              JOIN notes n ON n.id = notes_fts.rowid
-             WHERE notes_fts MATCH ?1 AND n.deleted_at IS NULL AND n.id IS NOT ?2
+             WHERE notes_fts MATCH ?1 AND n.deleted_at IS NULL AND NOT n.example AND n.id IS NOT ?2
              ORDER BY bm25(notes_fts), n.modified_at DESC
              LIMIT ?3",
         )?
@@ -386,7 +397,7 @@ pub fn matching(
             let mut found: Vec<(f32, i64)> = connection
                 .prepare_cached(
                     "SELECT n.id, m.meaning FROM meanings m JOIN notes n ON n.id = m.note_id
-                     WHERE n.deleted_at IS NULL AND n.id IS NOT ?1",
+                     WHERE n.deleted_at IS NULL AND NOT n.example AND n.id IS NOT ?1",
                 )?
                 .query_map([exclude], |row| {
                     let id = row.get(0)?;
@@ -893,7 +904,7 @@ pub fn add_group(
 pub fn rename_group(connection: &Connection, id: i64, title: &str) -> rusqlite::Result<()> {
     let title = tidy(title);
     connection.execute(
-        "UPDATE groups SET title = ?2, by_hand = ?3 WHERE id = ?1",
+        "UPDATE groups SET title = ?2, by_hand = ?3, example = 0 WHERE id = ?1",
         params![id, title, !title.is_empty()],
     )?;
     Ok(())
@@ -918,6 +929,8 @@ pub struct Canvas {
     pub empty: Vec<Empty>,
     /// Groups that are shown as a list.
     pub listed: Vec<i64>,
+    /// Notes that came with the app.
+    pub examples: Vec<i64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -968,7 +981,7 @@ pub fn canvas(connection: &Connection) -> rusqlite::Result<Canvas> {
         .prepare("SELECT id FROM groups WHERE listed ORDER BY id")?
         .query_map([], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?;
-    Ok(Canvas { cards, titles, empty, listed })
+    Ok(Canvas { cards, titles, empty, listed, examples: examples::left(connection)? })
 }
 
 /// Everything in a group, oldest note first, to take out of the app.
@@ -1207,6 +1220,8 @@ mod tests {
              ALTER TABLE groups DROP COLUMN moved;
              ALTER TABLE groups DROP COLUMN listed;
              ALTER TABLE notes DROP COLUMN done;
+             ALTER TABLE notes DROP COLUMN example;
+             ALTER TABLE groups DROP COLUMN example;
              PRAGMA user_version = 6;",
         )?;
         set_setting(&connection, "grouped_by", model_files::VERSION)?;
@@ -1358,6 +1373,8 @@ mod tests {
             "ALTER TABLE groups DROP COLUMN listed;
              ALTER TABLE groups DROP COLUMN moved;
              ALTER TABLE notes DROP COLUMN done;
+             ALTER TABLE notes DROP COLUMN example;
+             ALTER TABLE groups DROP COLUMN example;
              PRAGMA user_version = 8;",
         )?;
         initialize(&connection)?;

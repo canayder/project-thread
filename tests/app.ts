@@ -19,10 +19,11 @@ type Setup = {
   titles?: Record<string, string>;
   empty?: CanvasData["empty"];
   listed?: number[];
+  examples?: number[];
   reminders?: { id: number; text: string }[];
   /** How much has to be fetched before the microphone works, in bytes. */
   missing?: number;
-  start?: { note?: number | null; pinned?: boolean; transparency?: number };
+  start?: { note?: number | null; pinned?: boolean; transparency?: number; welcome?: boolean };
 };
 
 /** What the page sees of the app: the notes, the answers it gave, and the text on the canvas. */
@@ -33,6 +34,7 @@ declare global {
       titles: Record<string, string>;
       empty: CanvasData["empty"];
       listed: number[];
+      examples: number[];
       /** The name of the file that the dialog for exporting answers with. */
       file: string | null;
       calls: Call[];
@@ -59,7 +61,7 @@ export const NOTES: Required<Pick<Setup, "cards" | "titles">> = {
 
 /** Stands in for the Rust side. It keeps notes and places, and does no grouping of its own. */
 function pretend(setup: Setup) {
-  const { titles = {}, empty = [], listed = [], start = {} } = setup;
+  const { titles = {}, empty = [], listed = [], examples = [], start = {} } = setup;
   const cards = (setup.cards ?? []).map((card) => ({ done: false, ...card }));
   let { reminders = [] } = setup;
   const callbacks: ((message: unknown) => void)[] = [];
@@ -69,6 +71,7 @@ function pretend(setup: Setup) {
     titles,
     empty,
     listed,
+    examples,
     file: null,
     calls: [] as Call[],
     drawn: [] as string[],
@@ -84,12 +87,13 @@ function pretend(setup: Setup) {
   let next = Math.max(0, ...cards.map((card) => card.id)) + 1;
   const canvas = () => {
     const { cards, empty, listed, titles } = app;
-    return structuredClone({ cards, empty, listed, titles });
+    const examples = app.examples.filter((id) => cards.some((card) => card.id === id));
+    return structuredClone({ cards, empty, examples, listed, titles });
   };
   const read = (card?: Card) => (card ? { id: card.id, content: card.text } : null);
   let deleted: Card | undefined;
   const answers: Record<string, (details: any) => unknown> = {
-    page_ready: () => ({ note: null, pinned: false, taken: null, transparency: 0, ...start }),
+    page_ready: () => ({ note: null, pinned: false, taken: null, transparency: 0, welcome: false, ...start }),
     save_note: ({ id, content }) => {
       const note = app.cards.find((other) => other.id === id);
       if (note) note.text = content;
@@ -155,6 +159,11 @@ function pretend(setup: Setup) {
     },
     delete_notes: ({ ids }) => {
       app.cards = app.cards.filter((card) => !ids.includes(card.id));
+      return canvas();
+    },
+    remove_examples: () => {
+      app.cards = app.cards.filter((card) => !app.examples.includes(card.id));
+      app.examples = [];
       return canvas();
     },
     list_group: ({ id, listed }) => {

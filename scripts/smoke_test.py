@@ -528,6 +528,29 @@ def whole_cluster():
     check("chosen text file", saved("chosen.txt").read_text(encoding="utf-8-sig"), texts)
 
 
+def welcome():
+    """Someone new finds the canvas with the mouse, sees the examples there, and removes them."""
+    examples = "SELECT count(*) FROM notes WHERE example AND deleted_at IS NULL"
+    wait("examples for someone new", lambda: number(examples) == 9)
+    time.sleep(1)
+    screenshot("first start")
+    frame = place()
+    click((frame.left + 50, frame.top + 18))
+    found = "SELECT count(*) FROM settings WHERE key = 'welcome' AND value = 'no'"
+    wait("the button opens the canvas", lambda: number(found) == 1)
+    time.sleep(1)
+    screenshot("canvas with the examples")
+    if placed() != 9:
+        sys.exit(f"FAILED: {placed()} examples are in a group")
+    # In the line at the bottom, which is in the middle of the window.
+    click(((frame.left + frame.right) // 2 + 156, frame.bottom - 37))
+    wait("one click removes the examples", lambda: number(examples) == 0)
+    time.sleep(1)
+    screenshot("canvas without the examples")
+    if number("SELECT count(*) FROM groups") or number("SELECT count(*) FROM places"):
+        sys.exit("FAILED: the examples left something behind")
+
+
 def pin_and_transparency():
     """Checks the pin over another window, and that the window shows through the page."""
     behind = subprocess.Popen(
@@ -661,6 +684,7 @@ def main():
     # The first start on a computer sets up the browser component, which can take many seconds.
     app = subprocess.Popen([executable])
     wait("very first start to page in front", in_front, seconds=90)
+    welcome()
     app.kill()
     app.wait()
     time.sleep(2)

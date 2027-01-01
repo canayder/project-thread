@@ -1,4 +1,5 @@
 mod arrange;
+mod examples;
 mod export;
 mod links;
 mod meaning;
@@ -127,6 +128,16 @@ fn matching_notes(
 fn canvas(state: State<'_, AppState>) -> Result<Canvas, String> {
     state.worker.arrange_now()?;
     state.worker.wake(false);
+    state.notes(|connection| {
+        examples::canvas_found(connection)?;
+        notes::canvas(connection)
+    })
+}
+
+/// Takes away the notes that came with the app.
+#[tauri::command(async)]
+fn remove_examples(state: State<'_, AppState>) -> Result<Canvas, String> {
+    state.worker.by_hand(examples::remove)?;
     state.notes(notes::canvas)
 }
 
@@ -255,11 +266,13 @@ struct Start {
     pinned: bool,
     /// In percent.
     transparency: u8,
+    /// Someone is new, and has not found the canvas yet.
+    welcome: bool,
 }
 
-/// The page calls this once it can take text.
+/// The page calls this once it can take text, with the language that Windows is in.
 #[tauri::command]
-fn page_ready(app: AppHandle) -> Start {
+fn page_ready(language: String, app: AppHandle) -> Start {
     let state = app.state::<AppState>();
     state.page_ready.store(true, Ordering::Relaxed);
     let wanted = state.wanted.swap(false, Ordering::Relaxed);
@@ -281,6 +294,12 @@ fn page_ready(app: AppHandle) -> Start {
             .flatten()
             .and_then(|percent| percent.parse().ok())
             .unwrap_or(0),
+        welcome: state
+            .notes(|connection| examples::welcome(connection, &language))
+            .unwrap_or_else(|error| {
+                eprintln!("Could not add the examples: {error}");
+                false
+            }),
     }
 }
 
@@ -545,6 +564,7 @@ pub fn run() {
             cancel_reminder,
             matching_notes,
             canvas,
+            remove_examples,
             move_notes,
             move_group,
             delete_notes,

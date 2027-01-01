@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent, type PointerEvent } from "react";
 import ClusterMenu from "./ClusterMenu";
 import NoteMenu from "./NoteMenu";
+import { words } from "./words";
 import {
   buildScene,
   cardAt,
   draw,
   fit,
   groupAt,
+  opening as openingView,
   removedAt,
   CARD,
   GAP,
@@ -40,6 +42,9 @@ type Props = {
   onExportGroup: (id: number) => void;
   /** Deletes a group with these notes, which are all that someone was warned about. */
   onDeleteGroup: (id: number, notes: number[]) => void;
+  onRemoveExamples: () => void;
+  /** What just worked, if anything. */
+  said: string | null;
 };
 
 /** The notes, or the whole group, that were right-clicked, and where in the window. */
@@ -96,7 +101,9 @@ export default function Canvas({
   onMove,
   onMoveGroup,
   onOpen,
+  onRemoveExamples,
   onRename,
+  said,
 }: Props) {
   const element = useRef<HTMLCanvasElement>(null);
   const scene = useMemo(() => buildScene(data), [data]);
@@ -104,7 +111,7 @@ export default function Canvas({
   const shown = useRef({ scene, current });
   shown.current = { scene, current };
   const camera = useRef<Camera>({ x: 0, y: 0, scale: 1 });
-  /** Where the view is headed until someone moves it, so that it can follow the current note. */
+  /** What the view opened on, until someone moves it, so that it can follow notes that move. */
   const following = useRef<Camera | null>(null);
   const hovered = useRef<number | null>(null);
   const frame = useRef(0);
@@ -119,6 +126,8 @@ export default function Canvas({
   const titles = useRef<Title[]>([]);
   /** The group that was just turned into a list or back. */
   const turned = useRef<number | null>(null);
+  /** The examples were just removed, so the view may be of nothing. */
+  const removed = useRef(false);
   const [cursor, setCursor] = useState("default");
   const [naming, setNaming] = useState<Naming | null>(null);
   const [asked, setAsked] = useState<Asked | null>(null);
@@ -361,11 +370,15 @@ export default function Canvas({
           return;
         }
       }
-      // The notes were arranged again. Only follow the note this view was opened on.
+      // The notes were arranged again. Only follow them until someone has moved the view.
       const before = following.current;
-      if (card && before && (before.x !== card.x || before.y !== card.y)) {
-        following.current = { x: card.x, y: card.y, scale: before.scale };
-        moveTo(following.current);
+      const target = openingView(scene, card, data.examples.length > 0, width, height);
+      const moved =
+        before && (before.x !== target.x || before.y !== target.y || before.scale !== target.scale);
+      if (moved || removed.current) {
+        removed.current = false;
+        following.current = target;
+        moveTo(target);
       } else {
         redraw();
       }
@@ -373,16 +386,13 @@ export default function Canvas({
     }
     opened.current = true;
     canvas.focus();
-    if (card) {
-      camera.current = { x: card.x, y: card.y, scale: width / card.width };
-      following.current = { x: card.x, y: card.y, scale: 0.8 };
-      moveTo(following.current);
-    } else {
-      const all = fit(scene.groups, width, height);
-      camera.current = { ...all, scale: all.scale * 1.25 };
-      moveTo(all);
-    }
-  }, [current, moveTo, redraw, scene]);
+    const target = openingView(scene, card, data.examples.length > 0, width, height);
+    camera.current = card
+      ? { x: card.x, y: card.y, scale: width / card.width }
+      : { ...target, scale: target.scale * 1.25 };
+    following.current = target;
+    moveTo(target);
+  }, [current, data, moveTo, redraw, scene]);
 
   const hadMenu = useRef(false);
   useEffect(() => {
@@ -598,6 +608,7 @@ export default function Canvas({
     // Holding a finger on a note gets here too, and is not a click any more.
     drop();
     cancelAnimationFrame(move.current);
+    following.current = null;
     const { offsetX: x, offsetY: y } = event.nativeEvent;
     const card = cardUnder(x, y);
     if (!card) {
@@ -718,6 +729,30 @@ export default function Canvas({
           style={{ left: `clamp(136px, ${naming.x}px, 100% - 136px)`, top: naming.y - 24 }}
         />
       )}
+      <div aria-live="polite">
+        {said !== null ? (
+          <p className="said">{said}</p>
+        ) : data.examples.length > 0 ? (
+          <p className="said">
+            <span>{words.examples}</span>
+            <button
+              onClick={() => {
+                removed.current = true;
+                selected.current = new Set();
+                element.current?.focus();
+                onRemoveExamples();
+              }}
+              type="button"
+            >
+              {words.removeExamples}
+            </button>
+          </p>
+        ) : (
+          scene.groups.every((group) => group.id === null) && (
+            <p className="said">{words.noGroups}</p>
+          )
+        )}
+      </div>
     </>
   );
 }

@@ -61,6 +61,9 @@ const LARGE_GROUP: usize = 300;
 const SMALLEST_GROUP: usize = 3;
 /// Free cells kept around a new group so it has room to grow.
 const MARGIN: i32 = 2;
+/// The same for the first loose notes, which leave once they have a group. They are close enough to
+/// be seen together with the groups.
+const LOOSE_MARGIN: i32 = 1;
 
 /// A word that no other note has can't link notes, so it only dilutes a note's topic a little.
 const UNSHARED: f32 = 0.35;
@@ -503,9 +506,9 @@ impl Grid {
         })
     }
 
-    /// The middle of the nearest empty area that fits a new group.
-    fn empty_area(&self, near: Cell, size: usize) -> Cell {
-        let reach = ((size as f64).sqrt() / 2.0).ceil() as i32 + MARGIN;
+    /// The middle of the nearest empty area that fits a new group with a margin.
+    fn empty_area(&self, near: Cell, size: usize, margin: i32) -> Cell {
+        let reach = ((size as f64).sqrt() / 2.0).ceil() as i32 + margin;
         self.nearest(near, |cell| {
             square(reach).all(|(x, y)| !self.taken.contains_key(&(cell.0 + x, cell.1 + y)))
         })
@@ -843,7 +846,7 @@ pub fn arrange(items: &[Item], named: &[Named], by_meaning: bool) -> Arrangement
                 let all: Vec<Cell> = centres.values().copied().collect();
                 middle(&[centres[&Some(other)], middle(&all)])
             });
-        let centre = grid.empty_area(near, size);
+        let centre = grid.empty_area(near, size, MARGIN);
         centres.insert(Some(group), centre);
         for note in waiting.remove(&Some(group)).unwrap_or_default() {
             settle(note, Some(group), &mut grid, centre);
@@ -856,10 +859,11 @@ pub fn arrange(items: &[Item], named: &[Named], by_meaning: bool) -> Arrangement
         if let Some(cell) = group.and_then(|group| held.get(&group)) {
             grid.taken.remove(cell);
         }
+        let margin = if group.is_none() { LOOSE_MARGIN } else { MARGIN };
         let centre = centres
             .get(&group)
             .copied()
-            .unwrap_or_else(|| grid.empty_area((0, 0), notes.len()));
+            .unwrap_or_else(|| grid.empty_area((0, 0), notes.len(), margin));
         for note in notes {
             settle(note, group, &mut grid, centre);
         }

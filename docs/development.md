@@ -18,6 +18,10 @@ Notes are stored in a SQLite database in the operating system's application-data
 
 The tests of the page run with `npm.cmd test`, and those of the rest with `cargo test` in `src-tauri`.
 
+## What someone new sees
+
+The first time the app runs with no groups and fewer than ten notes, `src-tauri/src/examples.rs` puts three example groups on the canvas, and the page explains itself until the canvas has been opened. These texts, in `src/words.ts` and `examples.rs`, are in Turkish when Windows is, and in English otherwise. To see it again, close the app and move its database elsewhere.
+
 ## The two models
 
 | For | Model | Size |

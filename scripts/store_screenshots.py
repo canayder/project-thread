@@ -197,6 +197,11 @@ def pictures(executable, language, words):
     shutil.rmtree(DATABASE.parent, ignore_errors=True)
     stop(start(executable, CANVAS))
     connection = sqlite3.connect(DATABASE)
+    # The examples for someone new.
+    connection.execute("DELETE FROM notes")
+    connection.execute("DELETE FROM places")
+    connection.execute("DELETE FROM groups")
+    connection.execute("UPDATE settings SET value = 'no' WHERE key = 'welcome'")
     connection.executemany("INSERT INTO notes (content) VALUES (?)", [(note,) for note in words["notes"]])
     connection.commit()
     connection.close()

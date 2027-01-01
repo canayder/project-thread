@@ -13,6 +13,8 @@ export type CanvasData = {
   empty: { id: number; x: number; y: number }[];
   /** The groups that are shown as a list. */
   listed: number[];
+  /** The notes that came with the app. */
+  examples: number[];
 };
 
 /** The canvas point in the middle of the window, and how many pixels one canvas unit takes. */
@@ -32,6 +34,8 @@ export const READABLE = 0.3;
 export const TITLE_RISE = 10;
 /** Above this, cards show the note itself instead of its first line in large type. */
 const FULL_TEXT = 0.62;
+/** The closest the canvas is when it opens on part of the notes, so that some of the rest shows. */
+const OPENING = 0.8;
 
 const FAMILY = '"Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif';
 const PADDING = 16;
@@ -177,6 +181,28 @@ export function fit(groups: Group[], width: number, height: number, closest = 1)
     y: (top + bottom) / 2,
     scale: Math.max(MIN_SCALE, scale),
   };
+}
+
+/**
+ * What the canvas shows first: every note if they can be read, or else the whole group of the note
+ * that was open. Seeing one note up close says nothing about how they are grouped. The examples are
+ * there to show that, so with them it starts further out.
+ */
+export function opening(
+  scene: Scene,
+  card: Placed | undefined,
+  examples: boolean,
+  width: number,
+  height: number,
+): Camera {
+  const all = fit(scene.groups, width, height);
+  if (!card || all.scale >= (examples ? READABLE / 2 : READABLE)) return all;
+  const group = scene.groups.find((other) => other.id === card.group);
+  if (group && group.id !== null) {
+    const whole = fit([group], width, height, OPENING);
+    if (whole.scale >= READABLE) return whole;
+  }
+  return { x: card.x, y: card.y, scale: READABLE * 1.5 };
 }
 
 export function cardAt(scene: Scene, x: number, y: number): Placed | undefined {
