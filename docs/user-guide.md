@@ -6,17 +6,16 @@
 
 Press `Ctrl+Shift+Space` in any app, and write. Everything is saved by itself. `Esc` puts the page away, and the next time you get a blank one.
 
-![A page with one line about holidays in Lisbon, six buttons at the top right, and three earlier notes about Lisbon at the bottom](pictures/page.png)
+![A page with one line about holidays in Lisbon, All notes at the top left, five buttons at the top right, and three earlier notes about Lisbon at the bottom](pictures/page.png)
 
 **Earlier notes** about the same thing appear at the bottom. Click one to open it, or press `Ctrl+1`, `Ctrl+2` or `Ctrl+3`.
 
-**The buttons** appear when the mouse is over the page. From left to right:
+**All notes**, at the top left, shows everything you have written. The other buttons appear when the mouse is over the page. From left to right:
 
 | Button | What it does | Keys |
 | --- | --- | --- |
 | Microphone | Talk instead of typing | `Ctrl+M` |
 | Plus | Start a new note | `Ctrl+N` |
-| Four squares | Show all notes | `Ctrl+-` |
 | Half-filled circle | Hold it and drag sideways to make the page see-through | |
 | Pin | Keep the window above all others, or stop | `Ctrl+P` |
 | Cross | Put the page away | `Esc` |
@@ -25,7 +24,9 @@ Press `Ctrl+Shift+Space` in any app, and write. Everything is saved by itself. `
 
 ## Find your way around
 
-Press the four squares or `Ctrl+-`, or hold `Ctrl` and scroll, to zoom out from the page. Your notes lie on one large canvas, grouped by what they are about. Scroll to zoom, and drag an empty space to move around. Click a group to go closer, or a note to open it. `0` shows everything, and `Esc` goes back to the page.
+Press **All notes** or `Ctrl+-`, or hold `Ctrl` and scroll, to zoom out from the page. Your notes lie on one large canvas, grouped by what they are about. Three notes about the same thing make a group. Scroll to zoom, and drag an empty space to move around. Click a group to go closer, or a note to open it. `0` shows everything, and **Back** or `Esc` goes back to the page.
+
+The first time, there are a few example notes, so that you can see what groups look like. **Remove examples** at the bottom takes them away, and keeps everything you wrote.
 
 ![The Garden group with five notes, and a menu with Show as list, Copy all notes, Export and Delete cluster](pictures/groups.png)
 

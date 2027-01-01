@@ -90,24 +90,34 @@ textarea {
   color: var(--error);
 }
 
-/* Says that something worked, and goes away by itself. */
+/* A line at the bottom of the canvas, such as one that says that something worked. */
 .said {
+  display: flex;
+  gap: 12px;
   position: fixed;
   z-index: 3;
   bottom: 20px;
   left: 50%;
+  width: max-content;
   max-width: calc(100% - 40px);
   margin: 0;
   padding: 5px 16px;
-  overflow: hidden;
   transform: translateX(-50%);
   border: 1px solid light-dark(#dedede, #38383b);
   border-radius: 17px;
   font-size: 14px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
   background: var(--paper);
   pointer-events: none;
+}
+
+.said button {
+  flex: none;
+  padding: 0;
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  pointer-events: auto;
 }
 
 .confirm {
@@ -176,8 +186,38 @@ textarea {
   flex: none;
 }
 
+/* Always there, because nobody looks for a way to something they don't know about. */
+.all {
+  float: left;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 36px;
+  padding: 0 14px;
+  font-size: 13px;
+  color: var(--quiet);
+}
+
+/* The colour of the canvas, so that it can be read when there are notes behind it. */
+.canvas ~ .handle .all {
+  background: light-dark(#f7f7f7, #141416);
+}
+
+.all:hover {
+  color: var(--ink);
+}
+
+/* Stands out for as long as someone is new. */
+.all.welcome {
+  font-weight: 600;
+  color: light-dark(#3b6fd4, #7ea6f4);
+}
+
+textarea::placeholder {
+  color: var(--quiet);
+}
+
 .close,
-.all,
 .clear,
 .pin,
 .new,
@@ -189,7 +229,7 @@ textarea {
   opacity: 0;
 }
 
-.page:hover :is(.close, .all, .clear, .pin, .new, .talk),
+.page:hover :is(.close, .clear, .pin, .new, .talk),
 .clear[aria-pressed="true"],
 .pin[aria-pressed="true"],
 .talk[aria-pressed="true"] {

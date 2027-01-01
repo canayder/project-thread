@@ -10,11 +10,19 @@ import { shortcutFrom } from "./shortcut";
 import Transparency from "./Transparency";
 import { fit, useVoice } from "./voice";
 import VoiceLine from "./VoiceLine";
+import { words } from "./words";
 
 type Note = { id: number; content: string };
 
 /** What the app was left like, and what it was started for. */
-type Start = { note: number | null; pinned: boolean; taken: string | null; transparency: number };
+type Start = {
+  note: number | null;
+  pinned: boolean;
+  taken: string | null;
+  transparency: number;
+  /** Someone is new, and has not found the canvas yet. */
+  welcome: boolean;
+};
 
 type Reminder = { id: number; text: string };
 
@@ -47,6 +55,7 @@ export default function App() {
   const [hint, setHint] = useState<string | null>(null);
   const [pinned, setPinned] = useState(false);
   const [transparency, setTransparency] = useState(0);
+  const [welcome, setWelcome] = useState(false);
   const [deletedId, setDeletedId] = useState<number | null>(null);
   const [asking, setAsking] = useState<string | null>(null);
   const [error, setError] = useState("");
@@ -99,14 +108,14 @@ export default function App() {
 
   /** Writes what someone said where the caret is, or at the end of a page that has been left. */
   const write = useCallback(
-    (said: Page, words: string) => {
+    (said: Page, spoken: string) => {
       if (said.id !== null && gone.current.has(said.id)) return;
       const { current } = page;
       const here = said === current || (said.id !== null && said.id === current.id);
       const element = editor.current;
       if (here && element && !onCanvas.current) {
         const { selectionStart: from, selectionEnd: to, value } = element;
-        const { insert, caret } = fit(value.slice(0, from), words, value.slice(to));
+        const { insert, caret } = fit(value.slice(0, from), spoken, value.slice(to));
         if (!insert) return;
         type(element, { from, to, insert });
         if (caret < insert.length) element.setSelectionRange(from + caret, from + caret);
@@ -115,7 +124,7 @@ export default function App() {
         return;
       }
       const target = here ? current : said;
-      target.text += fit(target.text, words, "").insert;
+      target.text += fit(target.text, spoken, "").insert;
       if (here) setText(target.text);
       void attempt(() => save(target));
     },
@@ -192,7 +201,9 @@ export default function App() {
       await save(from);
       const notes = await invoke<CanvasData>("canvas");
       // The page may have been put away or switched in the meantime.
-      if (page.current === from) setCanvas(notes);
+      if (page.current !== from) return;
+      setCanvas(notes);
+      setWelcome(false);
     });
     openingCanvas.current = false;
   }, [attempt, leave, save]);
@@ -283,6 +294,11 @@ export default function App() {
   const deleteGroup = useCallback(
     (id: number, notes: number[]) => lose(notes, "delete_group", { id, notes }),
     [lose],
+  );
+
+  const removeExamples = useCallback(
+    () => lose(canvas?.examples ?? [], "remove_examples", {}),
+    [canvas, lose],
   );
 
   const listGroup = useCallback(
@@ -406,9 +422,10 @@ export default function App() {
   }, [canvas]);
 
   useEffect(() => {
-    void invoke<Start>("page_ready").then(
-      ({ note, pinned, taken, transparency }) => {
+    void invoke<Start>("page_ready", { language: navigator.language }).then(
+      ({ note, pinned, taken, transparency, welcome }) => {
         setPinned(pinned);
+        setWelcome(welcome);
         setTransparency(transparency);
         if (taken) setAsking(`Another app uses ${taken}. Press a new shortcut`);
         if (note !== null) void openNote(note);
@@ -528,15 +545,41 @@ export default function App() {
           onMove={moveNotes}
           onMoveGroup={moveGroup}
           onOpen={openFromCanvas}
+          onRemoveExamples={removeExamples}
           onRename={renameGroup}
+          said={said}
         />
       )}
 
-      {canvas && (
-        <div aria-live="polite">{said !== null && <p className="said">{said}</p>}</div>
-      )}
-
       <div className="handle" data-tauri-drag-region>
+        <button
+          className={welcome ? "all welcome" : "all"}
+          onClick={() => (canvas ? open(page.current) : void zoomOut())}
+          tabIndex={-1}
+          title={canvas ? `${words.back} (Esc)` : `${words.allNotes} (Ctrl+-)`}
+          type="button"
+        >
+          {canvas ? (
+            <svg aria-hidden="true" height="12" viewBox="0 0 12 12" width="12">
+              <path
+                d="M7.5 2L3.5 6l4 4"
+                fill="none"
+                stroke="currentColor"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                strokeWidth="1.5"
+              />
+            </svg>
+          ) : (
+            <svg aria-hidden="true" fill="currentColor" height="12" viewBox="0 0 12 12" width="12">
+              <rect height="4.5" rx="1" width="4.5" x="0.5" y="0.5" />
+              <rect height="4.5" rx="1" width="4.5" x="7" y="0.5" />
+              <rect height="4.5" rx="1" width="4.5" x="0.5" y="7" />
+              <rect height="4.5" rx="1" width="4.5" x="7" y="7" />
+            </svg>
+          )}
+          {canvas ? words.back : words.allNotes}
+        </button>
         <button
           aria-label="Close"
           className="close"
@@ -574,23 +617,6 @@ export default function App() {
             onDone={() => void attempt(() => invoke("set_transparency", { transparency }))}
             value={transparency}
           />
-        )}
-        {!canvas && (
-          <button
-            aria-label="All notes"
-            className="all"
-            onClick={() => void zoomOut()}
-            tabIndex={-1}
-            title="All notes (Ctrl+-)"
-            type="button"
-          >
-            <svg aria-hidden="true" fill="currentColor" height="12" viewBox="0 0 12 12" width="12">
-              <rect height="4.5" rx="1" width="4.5" x="0.5" y="0.5" />
-              <rect height="4.5" rx="1" width="4.5" x="7" y="0.5" />
-              <rect height="4.5" rx="1" width="4.5" x="0.5" y="7" />
-              <rect height="4.5" rx="1" width="4.5" x="7" y="7" />
-            </svg>
-          </button>
         )}
         <button
           aria-label="New note"
@@ -664,7 +690,10 @@ export default function App() {
           const over = boxAt(element, clientX, clientY) !== null;
           element.style.cursor = over ? "pointer" : "";
         }}
+        placeholder={welcome ? words.welcome : undefined}
         ref={editor}
+        // Behind the canvas, Tab must not get here, where typing would go unseen.
+        tabIndex={canvas ? -1 : undefined}
         value={text}
       />
 

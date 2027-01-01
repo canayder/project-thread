@@ -53,7 +53,7 @@ test("lists never cover another group, whatever shape the groups have", () => {
     const cards = canvas(seed);
     const groups = new Set(cards.map((card) => card.group!));
     const listed = [...groups].filter((group) => group % 2 === seed % 2);
-    const scene = buildScene({ cards, titles: {}, empty: [], listed });
+    const scene = buildScene({ cards, titles: {}, empty: [], examples: [], listed });
     for (const list of scene.groups.filter((group) => group.listed)) {
       lists += 1;
       const covers = scene.groups.some(
@@ -84,7 +84,7 @@ test("a list keeps every note once, inside its sheet", () => {
     const cards = Array.from({ length: count }, (_, index): Card => ({
       id: index + 1, text: "", group: 1, x: 264 * (index % side), y: 184 * Math.floor(index / side), done: false,
     }));
-    const [list] = buildScene({ cards, titles: {}, empty: [], listed: [1] }).groups;
+    const [list] = buildScene({ cards, titles: {}, empty: [], examples: [], listed: [1] }).groups;
     const spots = new Set(list.cards.map(({ x, y }) => `${x} ${y}`));
     expect(spots.size).toBe(count);
     for (const { height, width, x, y } of list.cards) {
@@ -110,7 +110,7 @@ test("ten thousand notes in lists are laid out at once", () => {
   });
   const listed = Array.from({ length: 500 }, (_, index) => index + 1);
   const start = performance.now();
-  buildScene({ cards, titles: {}, empty: [], listed });
+  buildScene({ cards, titles: {}, empty: [], examples: [], listed });
   const took = performance.now() - start;
   console.log(`${took.toFixed(0)} ms`);
   expect(took).toBeLessThan(250);

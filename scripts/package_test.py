@@ -122,8 +122,8 @@ def main():
     wait("Esc hides the page again", lambda: not visible())
     launch()
     wait("the Start menu shows the running app", in_front)
-    if len(processes()) != 1:
-        sys.exit(f"FAILED: running are {processes()}")
+    # The second one may show the window of the first before it is gone itself.
+    wait("only one app keeps running", lambda: len(processes()) == 1)
 
     press(CTRL, N)
     reminders()
